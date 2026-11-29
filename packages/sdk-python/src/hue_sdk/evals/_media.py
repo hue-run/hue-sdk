@@ -27,6 +27,7 @@ import urllib3
 
 from .._inline_files import loads_message
 from .._otel_compat import suppress_instrumentation
+from .._session import HueSession
 
 MediaFetchErrorReason = Literal[
     "not_found", "missing", "unavailable", "forbidden", "too_large", "digest_mismatch", "failed"
@@ -143,11 +144,6 @@ _MAX_ANSWER_BYTES = 64 * 1024
 _PREFIX_BYTES = 16 * 1024
 # Nesting a value is walked to; deeper parts stay as they are.
 _MAX_DEPTH = 128
-
-
-def _no_auth(request: Any) -> Any:
-    """Leaves a request as it is: no .netrc credentials are added to it."""
-    return request
 
 
 def _digest(value: object) -> str:
@@ -410,13 +406,16 @@ class MediaClient:
         attempt = 0
         while True:
             try:
-                with requests.get(
-                    f"{self._base_url}/api/v1{path}",
-                    headers=self._headers,
-                    timeout=self._timeout,
-                    allow_redirects=False,
-                    stream=True,
-                ) as response:
+                with (
+                    HueSession() as session,
+                    session.get(
+                        f"{self._base_url}/api/v1{path}",
+                        headers=self._headers,
+                        timeout=self._timeout,
+                        allow_redirects=False,
+                        stream=True,
+                    ) as response,
+                ):
                     status = response.status_code
                     if status in (503, 429):
                         seconds = _retry_after(response)
@@ -450,14 +449,16 @@ class MediaClient:
         hasher = hashlib.sha256()
         data = bytearray()
         try:
-            with requests.get(
-                grant.url,
-                auth=_no_auth,
-                # A read timeout bounds each wait for bytes, not the whole download.
-                timeout=max(self._timeout, _MIN_DOWNLOAD_IDLE_SECONDS),
-                allow_redirects=False,
-                stream=True,
-            ) as response:
+            with (
+                HueSession() as session,
+                session.get(
+                    grant.url,
+                    # A read timeout bounds each wait for bytes, not the whole download.
+                    timeout=max(self._timeout, _MIN_DOWNLOAD_IDLE_SECONDS),
+                    allow_redirects=False,
+                    stream=True,
+                ) as response,
+            ):
                 if not 200 <= response.status_code < 300:
                     raise MediaFetchError("failed", response.status_code)
                 for chunk in response.iter_content(chunk_size=65536):
