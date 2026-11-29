@@ -43,6 +43,7 @@ function hue(
     createStatus?: number;
     createBody?: Record<string, unknown>;
     report?: Record<string, unknown>;
+    intake?: { apps: { app: string; account: null }[]; assumptions: string[] };
     failCode?: string;
     evidenceConflicts?: number;
     putFailures?: number;
@@ -72,6 +73,7 @@ function hue(
     worldDefinitionId: "5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a",
     worldVersionId: status === "ready" ? VERSION : null,
     url: `http://127.0.0.1:${server.port}/worlds/${CREATION}`,
+    ...(status === "ready" ? options.intake : {}),
     ...(status === "ready" || status === "failed"
       ? {
           // The World import's report by app account.
@@ -122,6 +124,7 @@ function hue(
           return Response.json(options.createBody ?? {}, { status: options.createStatus });
         if (body.dryRun)
           return Response.json({
+            ...options.intake,
             outline: { linear: { teams: 2, issues: 40 } },
             estimate: { costUsd: 0.4, seconds: 90 },
           });
@@ -514,6 +517,42 @@ describe("hue world create", () => {
     expect(created.stdout).toContain(`World version: ${VERSION}`);
   });
 
+  test("lets Hue choose apps for a description and prints its choices", async () => {
+    const stand = hue({
+      statuses: ["ready"],
+      intake: {
+        apps: [
+          { app: "linear", account: null },
+          { app: "slack", account: null },
+        ],
+        assumptions: ["linear (Track design work)", "slack (Discuss designs)"],
+      },
+    });
+    const args = ["create", "--describe", " A design team ", "--origin", stand.origin];
+    const preview = await world([...args, "--dry-run"]);
+    const created = await world([...args, "--name", "Studio"]);
+    expect(stand.creations).toEqual([
+      {
+        idempotencyKey: expect.any(String),
+        name: "World",
+        dryRun: true,
+        sources: { description: { text: "A design team" } },
+      },
+      {
+        idempotencyKey: expect.any(String),
+        name: "Studio",
+        sources: { description: { text: "A design team" } },
+      },
+    ]);
+    for (const result of [preview, created]) {
+      expect(result.code).toBe(0);
+      expect(result.stdout).toContain(
+        "Apps: linear, slack\nAssumptions:\n  linear (Track design work)\n  slack (Discuss designs)",
+      );
+    }
+    expect(created.stdout).toContain(`World version: ${VERSION}`);
+  });
+
   test("prints a users file's users by app with their states, and counts a users document's readings", async () => {
     const states = ["login", "role", "slack_connection"];
     const summary = async (report: Record<string, unknown>) => {
@@ -705,6 +744,10 @@ describe("hue world create", () => {
     await writeFile(join(dir, "data", "misc", "a.json"), "[]");
     const cases: [string[], string][] = [
       [["create"], "--apps is required"],
+      [["create", "--describe", "A team", "--files", "data"], "--apps is required"],
+      [["create", "--describe", "A team", "--export-from", "linear"], "--apps is required"],
+      [["create", "--describe", "A team", "--apps", ","], "--apps needs at least one app id"],
+      [["create", "--describe", " "], "--describe needs the text"],
       [["create", "--apps", "Linear"], "not an app id"],
       [["create", "--apps", "slack", "--export-from", "linear"], "needs linear in --apps"],
       [["create", "--apps", "linear,slack", "--files", "data"], "data/misc/a.json"],
