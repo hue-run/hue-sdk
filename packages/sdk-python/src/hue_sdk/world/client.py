@@ -19,6 +19,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.connectionpool import ConnectionPool
 
 from .._otel_compat import suppress_instrumentation
+from .._session import HueSession
 from ..evals._json import MISSING, encode, json_value, uuid
 from ..transport import DEFAULT_BASE_URL, normalize_base_url, reject_positional_api_key
 from .readiness import (
@@ -429,7 +430,7 @@ class WorldClient:
         )
         _read_deadline.current = deadline
         try:
-            with requests.Session() as session:
+            with HueSession() as session:
                 if deadline is not None:
                     adapter = _DeadlineAdapter()
                     session.mount("http://", adapter)

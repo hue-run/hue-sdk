@@ -11,10 +11,11 @@ from urllib.parse import quote, urlencode
 import requests
 
 from .._otel_compat import suppress_instrumentation
+from .._session import HueSession
 from ..transport import DEFAULT_BASE_URL, normalize_base_url, reject_positional_api_key
 from . import _invocations
 from ._json import MISSING, encode, json_value, uuid
-from ._media import MediaClient, _no_auth
+from ._media import MediaClient
 
 if TYPE_CHECKING:
     from .types import CaseFileWrite
@@ -441,18 +442,21 @@ class EvaluationClient:
         try:
             attempt = 0
             while True:
-                with requests.request(
-                    method,
-                    f"{self.base_url}/api/v1{path}",
-                    data=payload,
-                    headers={
-                        **self._headers,
-                        **({"Content-Type": "application/json"} if payload is not None else {}),
-                    },
-                    timeout=self._timeout,
-                    allow_redirects=False,
-                    stream=True,
-                ) as response:
+                with (
+                    HueSession() as session,
+                    session.request(
+                        method,
+                        f"{self.base_url}/api/v1{path}",
+                        data=payload,
+                        headers={
+                            **self._headers,
+                            **({"Content-Type": "application/json"} if payload is not None else {}),
+                        },
+                        timeout=self._timeout,
+                        allow_redirects=False,
+                        stream=True,
+                    ) as response,
+                ):
                     delay = _refusal_retry_after(response) if attempt < _REFUSAL_RETRIES else None
                     if delay is None:
                         if not 200 <= response.status_code < 300:
@@ -1122,15 +1126,17 @@ class EvaluationClient:
         except ValueError:
             raise HueApiError(reason="malformed_response") from None
         try:
-            with requests.put(
-                url,
-                data=data,
-                headers=headers,
-                auth=_no_auth,
-                timeout=max(self._timeout, 120),
-                allow_redirects=False,
-                stream=True,
-            ) as response:
+            with (
+                HueSession() as session,
+                session.put(
+                    url,
+                    data=data,
+                    headers=headers,
+                    timeout=max(self._timeout, 120),
+                    allow_redirects=False,
+                    stream=True,
+                ) as response,
+            ):
                 if not 200 <= response.status_code < 300:
                     raise HueApiError(response.status_code, _retry_after_seconds(response))
         except requests.RequestException:
@@ -1150,13 +1156,16 @@ class EvaluationClient:
         try:
             attempt = 0
             while True:
-                with requests.get(
-                    f"{self.base_url}/api/v1/artifacts/{uuid(artifact_id)}/download",
-                    headers=self._headers,
-                    timeout=max(self._timeout, 120),
-                    allow_redirects=False,
-                    stream=True,
-                ) as response:
+                with (
+                    HueSession() as session,
+                    session.get(
+                        f"{self.base_url}/api/v1/artifacts/{uuid(artifact_id)}/download",
+                        headers=self._headers,
+                        timeout=max(self._timeout, 120),
+                        allow_redirects=False,
+                        stream=True,
+                    ) as response,
+                ):
                     delay = _refusal_retry_after(response) if attempt < _REFUSAL_RETRIES else None
                     if delay is None:
                         if not 200 <= response.status_code < 300:
