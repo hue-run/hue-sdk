@@ -86,14 +86,15 @@ const GAP_CLASSIFICATIONS = new Set([
   "provider_not_in_world",
 ]);
 
-export const WORLD_USAGE = `Usage: hue world create --apps <app,...> [options]
+export const WORLD_USAGE = `Usage: hue world create [options]
        hue world run <world version id> [options] -- <command> [args...]
 
 hue world create makes a World of Hue's simulated apps, filled from your files, from a
 description, or both, and prints its URL and World version once it is ready.
 
-  --apps LIST            The World's apps, comma-separated, such as linear,slack (required)
-  --name NAME            The World's name (default: the apps)
+  --apps LIST            The World's apps, comma-separated, such as linear,slack.
+                         With a description and no files or exports, Hue can choose the apps
+  --name NAME            The World's name (default: the app list or World)
   --files DIR            Upload the files under DIR as the apps' data; Hue keeps them exactly.
                          With one app every file is that app's; with several, each app's files
                          go in DIR/<app>/. Hidden files and symbolic links are skipped; a file
@@ -338,16 +339,19 @@ async function createWorld(argv: string[], ctx: Context, io: WorldCommandIo): Pr
     return 0;
   }
   const apps = list(values.apps);
-  if (!apps.length) throw new UsageError("--apps is required, such as --apps linear,slack");
+  if (values.apps !== undefined && !apps.length)
+    throw new UsageError("--apps needs at least one app id, such as linear or slack");
   for (const app of apps)
     if (!APP.test(app))
       throw new UsageError(`--apps names ${app}, which is not an app id such as linear or slack`);
-  const name = values.name ?? apps.join(", ");
-  if (!name.trim() || name.length > 100) throw new UsageError("--name must be 1 to 100 characters");
   const description = values.describe?.trim();
   if (values.describe !== undefined && !description)
     throw new UsageError("--describe needs the text that describes the data");
   const exportFrom = list(values["export-from"]);
+  if (!apps.length && (!description || values.files !== undefined || exportFrom.length))
+    throw new UsageError("--apps is required for empty Worlds, --files, and --export-from");
+  const name = values.name ?? (apps.length ? apps.join(", ") : "World");
+  if (!name.trim() || name.length > 100) throw new UsageError("--name must be 1 to 100 characters");
   for (const app of exportFrom) {
     if (!Object.hasOwn(EXPORTERS, app))
       throw new UsageError(
@@ -440,13 +444,14 @@ async function createWorld(argv: string[], ctx: Context, io: WorldCommandIo): Pr
       body: {
         idempotencyKey: randomUUID(),
         name,
-        apps: apps.map((app) => ({ app })),
+        ...(apps.length ? { apps: apps.map((app) => ({ app })) } : {}),
         ...(Object.keys(sources).length ? { sources } : {}),
         ...(values["dry-run"] ? { dryRun: true } : {}),
       },
     });
     if (values["dry-run"]) {
       ctx.out("Dry run: Hue created nothing.");
+      if (!apps.length) printIntake(ctx.out, answer);
       if (answer.estimate !== undefined) ctx.out(`Estimate: ${describe(answer.estimate)}`);
       if (answer.outline !== undefined)
         ctx.out(`Outline:\n${JSON.stringify(answer.outline, null, 2)}`);
@@ -489,6 +494,7 @@ async function createWorld(argv: string[], ctx: Context, io: WorldCommandIo): Pr
     }
     if (where) ctx.out(`World: ${where}`);
     if (creation.worldVersionId) ctx.out(`World version: ${creation.worldVersionId}`);
+    if (!apps.length) printIntake(ctx.out, creation);
     if (creation.report) printReport(ctx.out, creation.report);
     if (creation.worldVersionId)
       ctx.out(`Run your agent in it: hue world run ${creation.worldVersionId} -- <command>`);
@@ -644,10 +650,31 @@ function creationOf(answer: JsonObject) {
     status,
     url: text(creation.url),
     worldVersionId: text(creation.worldVersionId),
+    apps: creation.apps,
+    assumptions: creation.assumptions,
     errorCode: text(creation.errorCode),
     faults: Array.isArray(creation.faults) ? creation.faults.slice(0, 10) : [],
     report: isObject(creation.report) ? creation.report : undefined,
   };
+}
+
+function printIntake(
+  print: (line: string) => void,
+  { apps, assumptions }: { apps?: unknown; assumptions?: unknown },
+) {
+  const selected = Array.isArray(apps)
+    ? apps.flatMap((entry: unknown) =>
+        isObject(entry) && typeof entry.app === "string" ? [entry.app] : [],
+      )
+    : [];
+  if (selected.length) print(`Apps: ${selected.join(", ")}`);
+  const notes = Array.isArray(assumptions)
+    ? assumptions.filter((note: unknown) => typeof note === "string" && note.trim())
+    : [];
+  if (notes.length) {
+    print("Assumptions:");
+    for (const note of notes) print(`  ${note}`);
+  }
 }
 
 /**

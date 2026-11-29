@@ -344,7 +344,11 @@ A World is filled from your files, from a description, or both:
   skipped with a note: a link is never followed, so a planted one cannot read a file outside the
   directory into the upload. A file larger than 25 MiB is refused before anything is created.
 - `--describe "<text>"` asks Hue to generate the apps' data from the description.
-  `--dry-run` prints the outline and estimate Hue answers and creates nothing.
+  If `hue world create --help` lists `--apps` as optional with `--describe` alone, you can
+  omit `--apps` and Hue chooses the apps. The default name in that case is `World`.
+  `--dry-run` prints the outline and estimate without creating a World. When Hue chooses the
+  apps, the CLI also prints its choices and plan assumptions in a dry run or when the
+  World is ready.
 - `--export-from <list>` reads the named apps on your machine with your own access and uploads
   what they answer as each app's files, at most 25 MiB each. The app must also be in `--apps`.
 
