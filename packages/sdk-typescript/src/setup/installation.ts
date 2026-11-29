@@ -1,8 +1,20 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
-import { constants, type Stats } from "node:fs";
-import { chmod, lstat, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  fsyncSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  renameSync,
+  type Stats,
+  unlinkSync,
+} from "node:fs";
+import { lstat, open, readFile, unlink } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
+import { inDirectory, writeNewFileSync } from "../bound-directory.js";
 import { validSetupCredentialIdentity } from "./credential.js";
 
 const MAX_FILE_BYTES = 32 * 1024;
@@ -161,49 +173,30 @@ async function rejectSymlink(path: string, missing = false): Promise<void> {
   }
 }
 
-async function cleanupTemporary(path: string): Promise<void> {
+/** These take names relative to the project root the caller has entered with `inDirectory`. */
+function rejectSymlinkSync(name: string): void {
   try {
-    const info = await lstat(path);
-    if (info.isFile()) await unlink(path);
+    if (lstatSync(name).isSymbolicLink()) throw new Error("Unsafe setup path symlink");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
 }
 
-async function atomicWrite(
-  path: string,
-  contents: string,
-  mode: number,
-  guard?: () => Promise<void>,
-): Promise<void> {
-  await rejectSymlink(path, true);
-  const temporary = join(dirname(path), `.${basename(path)}.${randomUUID()}.tmp`);
-  let handle;
+function cleanupTemporarySync(name: string): void {
   try {
-    handle = await open(
-      temporary,
-      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-      mode,
-    );
-    await handle.writeFile(contents, "utf8");
-    await handle.sync();
-    await handle.close();
-    handle = undefined;
-    await chmod(temporary, mode);
-    await rejectSymlink(path, true);
-    await guard?.();
-    await rename(temporary, path);
-    if (process.platform !== "win32") {
-      const directory = await open(dirname(path), constants.O_RDONLY);
-      try {
-        await directory.sync();
-      } finally {
-        await directory.close();
-      }
-    }
+    if (lstatSync(name).isFile()) unlinkSync(name);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
+function syncDirectorySync(name: string): void {
+  if (process.platform === "win32") return;
+  const descriptor = openSync(name, constants.O_RDONLY);
+  try {
+    fsyncSync(descriptor);
   } finally {
-    await handle?.close();
-    await cleanupTemporary(temporary);
+    closeSync(descriptor);
   }
 }
 
@@ -378,6 +371,8 @@ function parseRecord(value: unknown, origin: string): SetupInstallationRecord {
 /** Owner-only, project/origin-scoped storage for installation proof and telemetry credentials. */
 export class FileSetupInstallationStore {
   private lastSnapshot?: { contents: string; info: Stats };
+  /** The project root directory object, as its first safety check found it. */
+  private root?: Stats;
   /** Resolved project directory containing the installation state. */
   readonly projectRoot: string;
   /** Exact normalized Hue origin scoped to this store. */
@@ -412,9 +407,45 @@ export class FileSetupInstallationStore {
       const info = await lstat(path);
       if (!info.isDirectory() || info.isSymbolicLink())
         throw new Error("Unsafe setup project root symlink");
+      if (path === this.projectRoot) this.root ??= info;
       const parent = dirname(path);
       if (parent === path) break;
       path = parent;
+    }
+  }
+
+  /**
+   * Runs `action` inside the project root this store first checked, with `local` mapping its paths
+   * to names there; a directory swapped in at the same path later is refused.
+   */
+  private async inProjectRoot<T>(action: (local: (path: string) => string) => T): Promise<T> {
+    if (!this.root) await this.rejectUnsafeProjectRoot();
+    return inDirectory(this.projectRoot, this.root!, () =>
+      action((path) => relative(this.projectRoot, path) || "."),
+    );
+  }
+
+  /** Writes through a private temporary file and an atomic rename inside the project root. */
+  private async atomicWrite(
+    path: string,
+    contents: string,
+    mode: number,
+    guard?: () => Promise<void>,
+  ): Promise<void> {
+    const temporary = join(dirname(path), `.${basename(path)}.${randomUUID()}.tmp`);
+    try {
+      await this.inProjectRoot((local) => {
+        rejectSymlinkSync(local(path));
+        writeNewFileSync(local(temporary), contents, mode);
+      });
+      await guard?.();
+      await this.inProjectRoot((local) => {
+        rejectSymlinkSync(local(path));
+        renameSync(local(temporary), local(path));
+        syncDirectorySync(local(dirname(path)));
+      });
+    } finally {
+      await this.inProjectRoot((local) => cleanupTemporarySync(local(temporary)));
     }
   }
 
@@ -556,7 +587,7 @@ export class FileSetupInstallationStore {
     }
     if (source.split(/\r?\n/u).includes(rule)) return;
     const separator = source.length === 0 || source.endsWith("\n") ? "" : "\n";
-    await atomicWrite(ignorePath, `${source}${separator}${rule}\n`, mode, async () => {
+    await this.atomicWrite(ignorePath, `${source}${separator}${rule}\n`, mode, async () => {
       await rejectSymlink(ignorePath, true);
       let current = "";
       try {
@@ -581,7 +612,8 @@ export class FileSetupInstallationStore {
     await rejectSymlink(this.directory);
     const info = await lstat(this.directory);
     if (!info.isDirectory()) throw new Error("Unsafe setup installation directory");
-    if (process.platform !== "win32") await chmod(this.directory, 0o700);
+    if (process.platform !== "win32")
+      await this.inProjectRoot((local) => chmodSync(local(this.directory), 0o700));
     for (const rule of LOCAL_IGNORE_RULES)
       await this.ensureIgnoreFile(join(this.directory, ".gitignore"), rule);
     await this.assertPrivateGitProtection(true);
@@ -622,11 +654,16 @@ export class FileSetupInstallationStore {
     await this.assertPrivateGitProtection(false);
     await this.ensureRootIgnored();
     await rejectSymlink(this.directory, true);
-    await mkdir(this.directory, { recursive: false, mode: 0o700 }).catch((error) => {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    await this.inProjectRoot((local) => {
+      try {
+        mkdirSync(local(this.directory), { recursive: false, mode: 0o700 });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      }
+      if (lstatSync(local(this.directory)).isSymbolicLink())
+        throw new Error("Unsafe setup path symlink");
+      if (process.platform !== "win32") chmodSync(local(this.directory), 0o700);
     });
-    await rejectSymlink(this.directory);
-    if (process.platform !== "win32") await chmod(this.directory, 0o700);
     for (const rule of LOCAL_IGNORE_RULES)
       await this.ensureIgnoreFile(join(this.directory, ".gitignore"), rule);
     await this.assertPrivateGitProtection(true);
@@ -639,26 +676,10 @@ export class FileSetupInstallationStore {
       managedFiles: {},
     };
     try {
-      const handle = await open(
-        this.path,
-        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-        0o600,
-      );
-      try {
-        await handle.writeFile(`${JSON.stringify(record)}\n`, "utf8");
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
-      if (process.platform !== "win32") await chmod(this.path, 0o600);
-      if (process.platform !== "win32") {
-        const directory = await open(this.directory, constants.O_RDONLY);
-        try {
-          await directory.sync();
-        } finally {
-          await directory.close();
-        }
-      }
+      await this.inProjectRoot((local) => {
+        writeNewFileSync(local(this.path), `${JSON.stringify(record)}\n`, 0o600);
+        syncDirectorySync(local(this.directory));
+      });
       this.lastSnapshot = await this.snapshot();
       return record;
     } catch (error) {
@@ -678,7 +699,7 @@ export class FileSetupInstallationStore {
     const expected = this.lastSnapshot;
     if (!expected)
       throw new Error("Refusing to save an installation without loading its current state");
-    await atomicWrite(this.path, `${JSON.stringify(record)}\n`, 0o600, async () => {
+    await this.atomicWrite(this.path, `${JSON.stringify(record)}\n`, 0o600, async () => {
       await this.assertPrivateGitProtection(true);
       const current = await this.snapshot();
       if (
@@ -708,7 +729,7 @@ export class FileSetupInstallationStore {
 <script>location.replace(${encoded})</script>
 <p>This private Hue setup handoff is opened locally. Close this page if it does not continue.</p>
 `;
-    await atomicWrite(this.claimHandoffPath, html, 0o600, () =>
+    await this.atomicWrite(this.claimHandoffPath, html, 0o600, () =>
       this.assertPrivateGitProtection(true),
     );
     return this.claimHandoffPath;

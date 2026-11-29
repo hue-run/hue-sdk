@@ -1,11 +1,12 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { access, chmod, lstat, open, readFile, rename, stat, unlink } from "node:fs/promises";
+import { constants, lstatSync, renameSync, type Stats, unlinkSync } from "node:fs";
+import { access, lstat, readFile, stat } from "node:fs/promises";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
 import { parseArgs } from "node:util";
+import { inDirectory, writeNewFileSync } from "../bound-directory.js";
 import { isLoopbackHost } from "../config.js";
 import { DEFAULT_ENV_FILE, envFileArgument, envFileOptions } from "./env-file.js";
 
@@ -418,16 +419,6 @@ class EnvFileError extends Error {
   }
 }
 
-async function rejectSymlink(path: string): Promise<void> {
-  try {
-    if ((await lstat(path)).isSymbolicLink())
-      throw new EnvFileError(`Refusing to write ${path}: it is a symbolic link.`);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-    throw error;
-  }
-}
-
 async function readEnvFile(path: string): Promise<{ text: string; exists: boolean }> {
   let info;
   try {
@@ -487,29 +478,32 @@ export function mergeEnvText(text: string, entries: Record<string, string>): str
   return output.length ? `${output.join("\n")}\n` : "";
 }
 
-/** Writes owner-only content through a private temporary file and an atomic rename. */
-async function writePrivateFile(path: string, text: string, mode: number): Promise<void> {
-  await rejectSymlink(path);
-  const temporary = join(dirname(path), `.${basename(path)}.${randomUUID()}.tmp`);
-  try {
-    const handle = await open(
-      temporary,
-      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-      mode,
-    );
+/**
+ * Writes owner-only content through a private temporary file and an atomic rename, both inside the
+ * directory object `directory` identified when the command started.
+ */
+function writePrivateFile(path: string, text: string, mode: number, directory: Stats): void {
+  const name = basename(path);
+  const temporary = `.${name}.${randomUUID()}.tmp`;
+  inDirectory(dirname(path), directory, () => {
     try {
-      await handle.writeFile(text, "utf8");
-      await handle.sync();
-    } finally {
-      await handle.close();
+      if (lstatSync(name).isSymbolicLink())
+        throw new EnvFileError(`Refusing to write ${path}: it is a symbolic link.`);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
-    await chmod(temporary, mode);
-    await rejectSymlink(path);
-    await rename(temporary, path);
-  } catch (error) {
-    await unlink(temporary).catch(() => undefined);
-    throw error;
-  }
+    try {
+      writeNewFileSync(temporary, text, mode);
+      renameSync(temporary, name);
+    } catch (error) {
+      try {
+        unlinkSync(temporary);
+      } catch {
+        // Nothing was created, or it is already gone.
+      }
+      throw error;
+    }
+  });
 }
 
 async function findExecutable(name: string, env: NodeJS.ProcessEnv): Promise<string | null> {
@@ -577,7 +571,7 @@ async function gitIgnoreStatus(envPath: string, env: NodeJS.ProcessEnv): Promise
   return "unknown";
 }
 
-async function appendIgnoreRule(ignorePath: string, rule: string): Promise<void> {
+async function appendIgnoreRule(ignorePath: string, rule: string, directory: Stats): Promise<void> {
   let text = "";
   let mode = 0o644;
   try {
@@ -593,7 +587,7 @@ async function appendIgnoreRule(ignorePath: string, rule: string): Promise<void>
   }
   if (text.split(/\r?\n/u).includes(rule)) return;
   const separator = text.length === 0 || text.endsWith("\n") ? "" : "\n";
-  await writePrivateFile(ignorePath, `${text}${separator}${rule}\n`, mode);
+  writePrivateFile(ignorePath, `${text}${separator}${rule}\n`, mode, directory);
 }
 
 function parseLoginArguments(argv: string[]) {
@@ -672,7 +666,10 @@ export async function runLoginCommand(argv: string[], io: LoginCommandIo = {}): 
   const envDisplay = displayPath(cwd, envPath);
 
   let envFile: { text: string; exists: boolean };
+  // Writes go only into this directory object; one swapped in at the same path later is refused.
+  let envDirectory: Stats;
   try {
+    envDirectory = await stat(dirname(envPath));
     envFile = await readEnvFile(envPath);
   } catch (error) {
     return fail((error as Error).message);
@@ -763,7 +760,7 @@ export async function runLoginCommand(argv: string[], io: LoginCommandIo = {}): 
     if (!failure) {
       const text = mergeEnvText(envFile.text, updates);
       try {
-        await writePrivateFile(envPath, text, 0o600);
+        writePrivateFile(envPath, text, 0o600, envDirectory);
         envFile = { text, exists: true };
         stored.push(...kinds);
         const urls = kinds.map((kind) => KEY_KINDS[kind].urlVariable).join(" and ");
@@ -791,7 +788,7 @@ export async function runLoginCommand(argv: string[], io: LoginCommandIo = {}): 
     if (status === "not-ignored") {
       if (parsed.values.gitignore) {
         try {
-          await appendIgnoreRule(ignorePath, basename(envPath));
+          await appendIgnoreRule(ignorePath, basename(envPath), envDirectory);
           out(`Added ${basename(envPath)} to ${displayPath(cwd, ignorePath)}.`);
         } catch (error) {
           stderr.write(
