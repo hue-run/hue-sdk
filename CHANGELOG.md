@@ -15,6 +15,16 @@ refuses to publish a version without a matching entry below.
 - `hue world create --describe` lets Hue choose the apps when you omit `--apps`.
   A dry run or completed creation prints the selected apps and plan assumptions.
 
+#### Fixed
+
+- `runExperiment` no longer leaves one case's evaluator-only files (`org_template`,
+  `evaluator_reference`) on disk while another case's target runs. A case downloads, grades and
+  removes them while no target of the run is running, and targets that have not started wait for
+  it. A copy that cannot be removed now fails the run instead of warning
+  (`HUE_CASE_FILES_NOT_REMOVED`), and no target starts after it. Copies a stopped run left behind
+  are removed before the next run's first target starts. `rescore` removes its copies of a
+  subject's files once graded.
+
 ### [0.30.2] - 2026-11-13
 
 #### Added
@@ -2204,6 +2214,15 @@ No registry release is claimed until publication and registry acceptance complet
 - `agent_environment` sets `HUE_WORLD_EXPIRES_AT` to the world's `expiresAt` (RFC 3339), until
   when the world token is valid, unless the world's `env` names it. A value inherited from the
   parent is replaced like the other `HUE_WORLD_*` variables.
+
+#### Fixed
+
+- `run_experiment` no longer leaves one case's evaluator-only files (`org_template`,
+  `evaluator_reference`) on disk while another case's target runs. A case saves, grades and
+  removes them while no target of the run is running, and targets that have not started wait for
+  it. A copy that cannot be removed now fails the run instead of warning, and no target starts
+  after it. Copies a stopped run left behind are removed before the next run's first target
+  starts. `rescore` removes its copies of a subject's files once graded.
 
 ### [0.15.1] - 2026-11-08
 

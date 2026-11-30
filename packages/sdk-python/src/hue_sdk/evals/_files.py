@@ -7,7 +7,6 @@ import hashlib
 import os
 import shutil
 import stat
-import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -457,14 +456,21 @@ def verify_case_files(client: EvaluationClient, files: Sequence[Mapping[str, Any
         _download_verified(client, file)
 
 
-def remove_case_files(directory: Path) -> None:
-    """Remove a directory of case files; a failure is a warning and never fails the case."""
+class EvaluatorFilesNotRemovedError(RuntimeError):
+    """Evaluator-only copies stayed on disk: no target of the run starts again."""
+
+    def __init__(self, directory: Path) -> None:
+        super().__init__(f"Could not remove the evaluator-only files in {directory}")
+
+
+def remove_evaluator_files(directory: Path) -> None:
+    """Remove a directory that may hold evaluator-only copies; one left on disk fails the run."""
     try:
         shutil.rmtree(directory)
     except FileNotFoundError:
         pass
-    except OSError:
-        warnings.warn(f"Could not remove the case files in {directory}", stacklevel=2)
+    except OSError as error:
+        raise EvaluatorFilesNotRemovedError(directory) from error
 
 
 def download_case_files(

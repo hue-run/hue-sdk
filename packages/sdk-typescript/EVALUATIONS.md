@@ -450,15 +450,17 @@ already saved with the pinned identity is reused instead of downloaded again. Th
 `org_template` and `evaluator_reference` files (an organization's template, a legal corpus, an
 answer key) reach scorers but not the agent. They are fetched only when a bound code evaluator
 runs in this process: checked with the others before the execution starts but not kept, then
-downloaded again and saved after the target finished, so they are not on disk while the agent
-runs. An agent running as the same operating-system user
+downloaded again after the target finished, graded and removed while no target of the run is
+running, so they are not on disk while any agent of the run runs. Targets that have not started
+wait for that grading, and a copy that cannot be removed fails the run before another target
+starts. An agent running as the same operating-system user
 as the runner can still read whatever the runner can; run it under another account when local
 evaluator material must stay out of its reach. Verified copies live under `filesDirectory` (default
 `<checkpointDirectory>/files`, created mode 0700), evaluator-only files apart from the agent's, and
 each case gets its own private `context.outputDirectory` to write into. The files of a case pinned
 to a world are removed when it ends, except staged outputs an interrupted upload resumes from;
-those of a direct case stay for inspection, except its evaluator-only files, which are removed when
-it ends so no later case's agent finds them.
+those of a direct case stay for inspection, except its evaluator-only files. `rescore` removes the
+copies of a subject's files once it has graded them.
 
 Return generated documents by wrapping the output in `withFiles(output, files)`. Each entry names a
 `path` or in-memory `bytes`, a `filename`, a Hue-accepted `contentType` and at most one `primary`.
