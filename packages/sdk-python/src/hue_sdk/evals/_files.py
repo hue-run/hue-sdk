@@ -7,7 +7,6 @@ import hashlib
 import os
 import shutil
 import stat
-import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -458,13 +457,11 @@ def verify_case_files(client: EvaluationClient, files: Sequence[Mapping[str, Any
 
 
 def remove_case_files(directory: Path) -> None:
-    """Remove a directory of case files; a failure is a warning and never fails the case."""
+    """Remove a directory of case files; one already gone is removed, any other failure raises."""
     try:
         shutil.rmtree(directory)
     except FileNotFoundError:
         pass
-    except OSError:
-        warnings.warn(f"Could not remove the case files in {directory}", stacklevel=2)
 
 
 def download_case_files(
