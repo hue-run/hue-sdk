@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir, readdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { ROOT_CONTEXT } from "@opentelemetry/api";
 import type { HueClient } from "../client.js";
@@ -205,6 +205,70 @@ async function removeCaseFiles(directory: string): Promise<void> {
     process.emitWarning(`Could not remove the case files in ${directory}`, {
       code: "HUE_CASE_FILES_NOT_REMOVED",
     });
+  }
+}
+/** Evaluator-only copies stayed on disk: no target of this run starts again. */
+class EvaluatorFilesNotRemovedError extends Error {
+  constructor(directory: string, options?: ErrorOptions) {
+    super(`Could not remove the evaluator-only files in ${directory}`, options);
+    this.name = "EvaluatorFilesNotRemovedError";
+  }
+}
+async function removeEvaluatorFiles(directory: string): Promise<void> {
+  try {
+    await rm(directory, { recursive: true, force: true });
+  } catch (cause) {
+    throw new EvaluatorFilesNotRemovedError(directory, { cause });
+  }
+}
+/** Keeps one run's targets apart from evaluator-only files on disk. Every target holds it
+ * shared; a case grading with those files holds it alone, from their download to their removal,
+ * and a waiting grader holds back targets not yet started. A failed removal shuts it for good. */
+class EvaluatorFileGate {
+  private targets = 0;
+  private graders = 0;
+  private failure: Error | undefined;
+  private waiters: (() => void)[] = [];
+  private async until(ready: () => boolean): Promise<void> {
+    while (!ready()) await new Promise<void>((resolve) => this.waiters.push(resolve));
+  }
+  private wake(): void {
+    for (const resolve of this.waiters.splice(0)) resolve();
+  }
+  /** Counts a target as running until the returned function is called. */
+  async enterTarget(): Promise<() => void> {
+    await this.until(() => this.failure !== undefined || this.graders === 0);
+    if (this.failure) throw this.failure;
+    this.targets += 1;
+    let left = false;
+    return () => {
+      if (left) return;
+      left = true;
+      this.targets -= 1;
+      this.wake();
+    };
+  }
+  /** Runs `grade` while no target runs, then removes `directory`, the files it downloaded. */
+  async grade<T>(directory: string, grade: () => Promise<T>): Promise<T> {
+    this.graders += 1;
+    try {
+      await this.until(() => this.targets === 0);
+      const outcome = await grade().then(
+        (value) => ({ value }),
+        (error: unknown) => ({ error }),
+      );
+      try {
+        await removeEvaluatorFiles(directory);
+      } catch (error) {
+        this.failure ??= error as Error;
+        throw error;
+      }
+      if ("error" in outcome) throw outcome.error;
+      return outcome.value;
+    } finally {
+      this.graders -= 1;
+      this.wake();
+    }
   }
 }
 /** What a world case keeps when it ends early: the staged outputs its `uploading` checkpoint
@@ -499,7 +563,8 @@ function systemic(error: unknown): boolean {
   return (
     error instanceof HueApiError ||
     error instanceof HueExportError ||
-    error instanceof TargetOutcomeUncertainError
+    error instanceof TargetOutcomeUncertainError ||
+    error instanceof EvaluatorFilesNotRemovedError
   );
 }
 /** Runs every case, `concurrency` at a time. One case's own failure (an attempt without a saved
@@ -766,6 +831,17 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
       await store.write(sweep, { pending: false });
     }
     const filesRoot = resolve(options.filesDirectory ?? join(options.checkpointDirectory, "files"));
+    const gate = new EvaluatorFileGate();
+    // Evaluator-only copies a stopped run left behind go before any target starts.
+    const entries = await readdir(filesRoot, { withFileTypes: true }).catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return [];
+        throw error;
+      },
+    );
+    for (const entry of entries)
+      if (entry.isDirectory())
+        await removeEvaluatorFiles(join(filesRoot, entry.name, "evaluator-inputs"));
     const sanitize = (message: string) =>
       message.slice(0, 4000).toWellFormed().replaceAll("\u0000", "");
     // A target stopped at its world's deadline is a `TargetTimeout`, told apart from an error the
@@ -802,31 +878,36 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
       /** The target's output, in memory when result content is not persisted. */
       output: JsonValue | undefined,
     ): Promise<Prepared> {
-      const needed = neededInputFiles(frozenCase.inputFiles, versions, options);
-      const inputs = needed.length
-        ? (await downloadCaseInputs(options.client, needed, caseDirectory)).all
-        : [];
       await uploadOutputFiles(options.client, saved.executionId, saved.files, () =>
         store.write(file, saved),
       );
       const outputs = localOutputFiles(saved.files);
       const primary = outputs.find((item) => item.primary);
-      const scores = await scoresFor(
-        versions,
-        {
-          inputs: frozenCase.inputs,
-          hasExpected: frozenCase.hasExpected,
-          ...(frozenCase.hasExpected ? { expected: frozenCase.expected! } : {}),
-          metadata: frozenCase.metadata,
-          hasOutput: saved.hasOutput,
-          ...(saved.hasOutput ? { output: output! } : {}),
-          executionState: saved.state,
-          ...(inputs.length || outputs.length ? { files: [...inputs, ...outputs] } : {}),
-        },
-        options,
-        saved.executionId,
-        pinsWorld(frozenCase),
-      );
+      const needed = neededInputFiles(frozenCase.inputFiles, versions, options);
+      const score = async () => {
+        const inputs = needed.length
+          ? (await downloadCaseInputs(options.client, needed, caseDirectory)).all
+          : [];
+        return scoresFor(
+          versions,
+          {
+            inputs: frozenCase.inputs,
+            hasExpected: frozenCase.hasExpected,
+            ...(frozenCase.hasExpected ? { expected: frozenCase.expected! } : {}),
+            metadata: frozenCase.metadata,
+            hasOutput: saved.hasOutput,
+            ...(saved.hasOutput ? { output: output! } : {}),
+            executionState: saved.state,
+            ...(inputs.length || outputs.length ? { files: [...inputs, ...outputs] } : {}),
+          },
+          options,
+          saved.executionId,
+          pinsWorld(frozenCase),
+        );
+      };
+      const scores = needed.some((entry) => !targetFileRoles.includes(entry.role))
+        ? await gate.grade(join(caseDirectory, "evaluator-inputs"), score)
+        : await score();
       const complete: CompleteExecution = {
         idempotencyKey: randomUUID(),
         state: saved.state,
@@ -950,7 +1031,7 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
         // Pinned input files are verified before an execution exists for the same reason. Only
         // the agent-visible ones are saved now: evaluator-only files a local code evaluator needs
         // are checked and dropped, and saved for scoring after the target finished, so they are
-        // not on disk while it runs.
+        // not on disk while it or any other target of this run runs.
         const caseDirectory = caseDirectoryOf(frozenCase);
         const isTargetFile = (entry: CaseFile) =>
           (targetFileRoles as readonly string[]).includes(entry.role);
@@ -969,6 +1050,8 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
         await mkdir(outputDirectory, { recursive: true, mode: 0o700 });
         const failureSequenceBefore = options.hue.transport.getFailureSequence();
         let outcome: Uploading | undefined;
+        // Taken before the execution exists, so a shut gate spends no execution slot.
+        const leaveTarget = await gate.enterTarget();
         try {
           checkpoint = await options.hue.withSpan(
             "hue.experiment.case",
@@ -1027,6 +1110,8 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
                 if (thrown instanceof TargetErrorWithOutput && options.persistResultContent)
                   output = thrown.output;
                 options.hue.recordError(span.span, error);
+              } finally {
+                leaveTarget();
               }
               // Output validation is outside the target catch: a successful target never becomes an agent error because upload serialization failed.
               if (output !== undefined) {
@@ -1103,6 +1188,8 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
             await store.write(file, outcome);
           }
           throw error;
+        } finally {
+          leaveTarget();
         }
         files.keepOutputs = false;
         // End root before waiting for both OTLP signals. Export failure leaves the prepared checkpoint intact.
@@ -1297,8 +1384,8 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
     await pool(items, concurrency, async (item) => {
       // A world case's directory goes however the case ends, a forced exit included. An
       // interrupted upload keeps only the staged outputs it resumes from; inputs are downloaded
-      // anew for scoring. A direct case's directory stays for inspection, except the scorers'
-      // copies of evaluator-only files, which go too, so no later case's target finds them.
+      // anew for scoring. A direct case's directory stays for inspection; the scorers' copies of
+      // evaluator-only files go as soon as it is graded (`EvaluatorFileGate`).
       const files: CaseFiles = { keepOutputs: true, directory: worldDirectoryOf(item.id) };
       const evaluatorInputs = join(directDirectoryOf(item.id), "evaluator-inputs");
       const untrack = onForcedExit(() => {
@@ -1312,7 +1399,6 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
         await releaseWorldFiles(files.directory, files.keepOutputs);
         throw error;
       } finally {
-        await removeCaseFiles(evaluatorInputs);
         untrack();
       }
     });
@@ -1404,36 +1490,43 @@ export async function rescore(options: RescoreOptions): Promise<RunnerReport> {
           (version) =>
             version.definition.kind === "local_code" && executableHere(version.definition, options),
         );
-        const files =
-          codeEvaluatorRunsHere && subject.files?.length
-            ? await downloadCaseFiles(
-                options.client,
-                subject.files,
-                join(filesRoot, `subject-${uuid(item.subjectId)}`),
-                subject.primaryArtifactId,
-              )
-            : [];
         // Older servers omit the world pin; keep their previous behaviour.
         const hasEnvironment =
           subject.environmentVersionId === undefined
             ? true
             : subject.environmentVersionId !== null || Boolean(subject.worldModelReference);
-        const scores = await scoresFor(
-          pending,
-          {
-            inputs: subject.inputs,
-            hasOutput: subject.hasOutput,
-            hasExpected: subject.hasExpected,
-            ...(subject.hasOutput ? { output: subject.output! } : {}),
-            ...(subject.hasExpected ? { expected: subject.expected! } : {}),
-            metadata: subject.metadata,
-            executionState: subject.executionState,
-            ...(files.length ? { files } : {}),
-          },
-          options,
-          subject.executionId,
-          hasEnvironment,
-        );
+        const subjectDirectory = join(filesRoot, `subject-${uuid(item.subjectId)}`);
+        let scores: SavedResult[];
+        try {
+          const files =
+            codeEvaluatorRunsHere && subject.files?.length
+              ? await downloadCaseFiles(
+                  options.client,
+                  subject.files,
+                  subjectDirectory,
+                  subject.primaryArtifactId,
+                )
+              : [];
+          scores = await scoresFor(
+            pending,
+            {
+              inputs: subject.inputs,
+              hasOutput: subject.hasOutput,
+              hasExpected: subject.hasExpected,
+              ...(subject.hasOutput ? { output: subject.output! } : {}),
+              ...(subject.hasExpected ? { expected: subject.expected! } : {}),
+              metadata: subject.metadata,
+              executionState: subject.executionState,
+              ...(files.length ? { files } : {}),
+            },
+            options,
+            subject.executionId,
+            hasEnvironment,
+          );
+        } finally {
+          // The copies can hold evaluator-only files, which a later run's target must not find.
+          await removeEvaluatorFiles(subjectDirectory);
+        }
         for (const score of scores) score.payload.evaluationItemId = item.id;
         saved = { scores };
         await store.write(file, saved);
