@@ -3,10 +3,11 @@ from __future__ import annotations
 import asyncio
 import copy
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
-from threading import Event, Lock
+from threading import Condition, Event, Lock
 from time import monotonic, sleep
 from typing import Any, cast
 from uuid import uuid4
@@ -93,6 +94,68 @@ def _receipt_turn(hue: Hue) -> Lock:
         if turn is None:
             turn = _receipt_turns[hue] = Lock()
         return turn
+
+
+class _GradingTurns:
+    """Targets run side by side; a case's evaluator-only files are written, scored and removed
+    only while no target in this process runs. A directory that could not be removed refuses
+    every later target until it is gone."""
+
+    def __init__(self) -> None:
+        self._changed = Condition()
+        self._targets = 0
+        self._waiting = 0
+        self._grading = False
+        self._left: set[Path] = set()
+
+    @contextmanager
+    def target(self) -> Iterator[None]:
+        with self._changed:
+            # A waiting grader goes first, so targets starting one after another cannot hold it
+            # off.
+            self._changed.wait_for(lambda: not self._grading and not self._waiting)
+            self._left = {path for path in self._left if os.path.lexists(path)}
+            if self._left:
+                raise RuntimeError(
+                    f"Evaluator-only files remain in {min(self._left)}; remove them before "
+                    "running a target."
+                )
+            self._targets += 1
+        try:
+            yield
+        finally:
+            with self._changed:
+                self._targets -= 1
+                self._changed.notify_all()
+
+    @contextmanager
+    def grading(self, directory: Path) -> Iterator[None]:
+        with self._changed:
+            self._waiting += 1
+            try:
+                self._changed.wait_for(lambda: not self._grading and not self._targets)
+            finally:
+                self._waiting -= 1
+            self._grading = True
+        left = False
+        try:
+            try:
+                yield
+            finally:
+                try:
+                    remove_case_files(directory)
+                except OSError:
+                    left = True
+                    raise
+        finally:
+            with self._changed:
+                if left:
+                    self._left.add(directory)
+                self._grading = False
+                self._changed.notify_all()
+
+
+_turns = _GradingTurns()
 
 
 def _trace_landed(hue: Hue, trace: dict[str, Any] | None) -> bool:
@@ -415,9 +478,10 @@ def run_experiment(
     execution starts, under ``files_directory`` (default ``<checkpoint_directory>/files``, mode
     0700): the target receives the agent-visible ones as ``context.files`` and local scorers
     receive every one as ``files`` in their context. Evaluator-only files are not on disk while
-    a target runs: they are checked before the execution starts without being kept, saved for
-    the scorers after the target finished and removed when the case ends. A file that does not
-    match its manifest raises ``CaseFileError`` without spending the case's execution.
+    any target runs: they are checked before the execution starts without being kept, and saved,
+    scored and removed while no target in this process runs. A removal that fails stops the run.
+    A file that does not match its manifest raises ``CaseFileError`` without spending the case's
+    execution.
     """
     _settings(persist_result_content, concurrency, schema_timeout_millis)
     if not isinstance(trace_evidence, TraceEvidence) or trace_evidence.mode not in (
@@ -489,41 +553,36 @@ def run_experiment(
 
     files_root = Path(os.path.abspath(files_directory or Path(checkpoint_directory) / "files"))
 
-    def execute(item: dict[str, Any]) -> None:
-        # The scorers' copies of evaluator-only files go however the case ends, so no later
-        # case's target finds them; the target's own copies stay for inspection.
-        try:
-            run_case(item)
-        finally:
-            remove_case_files(files_root / f"case-{uuid(item['id'])}" / "evaluator-inputs")
-
     def prepare(
         file: str, finished: dict[str, Any], case: dict[str, Any], output: Any
     ) -> dict[str, Any]:
         """The scores and completion of a target that finished, saved as the ``prepared``
-        checkpoint. The scorers' copies of evaluator-only files are fetched here, after the
-        target, so they are never on disk while it runs."""
+        checkpoint. The scorers' copies of evaluator-only files are fetched, scored and removed
+        in a grading turn, so they are never on disk while any target runs; the target's own
+        copies stay for inspection."""
         needed = _needed_input_files(case.get("inputFiles"), versions)
-        score_files: list[LocalFile] = (
-            download_case_inputs(client, needed, files_root / file)[0] if needed else []
-        )
+        private = any(entry["role"] not in TARGET_FILE_ROLES for entry in needed)
         has_output = finished["hasOutput"]
-        scores = _scores(
-            versions,
-            {
-                "inputs": case["inputs"],
-                "has_expected": case["hasExpected"],
-                **({"expected": case["expected"]} if case["hasExpected"] else {}),
-                "metadata": case["metadata"],
-                "has_output": has_output,
-                **({"output": output} if has_output else {}),
-                "execution_state": finished["state"],
-                **({"files": score_files} if score_files else {}),
-            },
-            local,
-            persist_result_content,
-            schema_timeout_millis,
-        )
+        with _turns.grading(files_root / file / "evaluator-inputs") if private else nullcontext():
+            score_files: list[LocalFile] = (
+                download_case_inputs(client, needed, files_root / file)[0] if needed else []
+            )
+            scores = _scores(
+                versions,
+                {
+                    "inputs": case["inputs"],
+                    "has_expected": case["hasExpected"],
+                    **({"expected": case["expected"]} if case["hasExpected"] else {}),
+                    "metadata": case["metadata"],
+                    "has_output": has_output,
+                    **({"output": output} if has_output else {}),
+                    "execution_state": finished["state"],
+                    **({"files": score_files} if score_files else {}),
+                },
+                local,
+                persist_result_content,
+                schema_timeout_millis,
+            )
         complete = {
             "idempotencyKey": str(uuid4()),
             "state": finished["state"],
@@ -602,7 +661,11 @@ def run_experiment(
             )
             sequence_before = hue.export_failure_sequence()
             finished: dict[str, Any] | None = None
+            # Held from before the execution starts until the target returns, so a target
+            # refused for files left on disk spends no execution.
+            running = ExitStack()
             try:
+                running.enter_context(_turns.target())
                 with hue.span(
                     "hue.experiment.case",
                     parent_context=Context(),
@@ -638,6 +701,7 @@ def run_experiment(
                     except Exception as error:
                         state, target_error = "error", error
                         span.record_error(error)
+                    running.close()
                     if output is not MISSING:
                         try:
                             json_value(output)
@@ -691,6 +755,8 @@ def run_experiment(
                         finished["trace"]["spans"] = ended
                         store.write(file, finished)
                 raise
+            finally:
+                running.close()
             # The root has ended: the count of spans this case ended is what its receipt is held
             # to, saved before the flush so a resume can hold the receipt to it too.
             ended = hue.spans_ended(span.trace_id)
@@ -751,7 +817,12 @@ def run_experiment(
                 report.result_ids.extend(score["receipt"])
 
     try:
-        _pool(items, concurrency, execute)
+        # Evaluator-only copies a process that stopped mid-grading left behind go before any
+        # target runs.
+        for leftover in files_root.glob("case-*/evaluator-inputs"):
+            with _turns.grading(leftover):
+                pass
+        _pool(items, concurrency, run_case)
         if recovered_completion.is_set():
             recovered = rescore(
                 client=client,

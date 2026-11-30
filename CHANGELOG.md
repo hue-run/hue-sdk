@@ -2205,6 +2205,14 @@ No registry release is claimed until publication and registry acceptance complet
   when the world token is valid, unless the world's `env` names it. A value inherited from the
   parent is replaced like the other `HUE_WORLD_*` variables.
 
+#### Fixed
+
+- `run_experiment` writes, scores and removes a case's evaluator-only files while no target in
+  the process runs, so a case still inside its target can no longer read another case's
+  `org_template` or `evaluator_reference` copies. A removal that fails now stops the run and
+  refuses later targets until the directory is gone, and copies a stopped process left behind
+  are removed before the first target runs.
+
 ### [0.15.1] - 2026-11-08
 
 #### Fixed

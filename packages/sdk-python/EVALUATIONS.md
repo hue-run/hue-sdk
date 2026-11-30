@@ -145,8 +145,9 @@ reused. The target receives the `source`, `attached_template`, `attached_referen
 `content_type`, `byte_size`, `sha256`, `path`). `org_template` and `evaluator_reference` files are
 downloaded, apart from the target's, only when a local code scorer grades the case, and reach
 scorers with the others as `context["files"]`: they are checked with the others before the
-execution starts but not kept, saved after the target finished and removed when the case ends, so
-they are not on disk while a target runs. A target running as the same operating-system user as
+execution starts but not kept, then saved, scored and removed while no target in the process
+runs, so they are not on disk while any target runs. A removal that fails stops the run. A target
+running as the same operating-system user as
 the runner can still read whatever the runner can. `rescore` passes a subject's frozen input and
 output files to local code scorers the same way.
 
