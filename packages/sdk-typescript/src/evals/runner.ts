@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { rmSync } from "node:fs";
-import { mkdir, rm } from "node:fs/promises";
+import { existsSync, rmSync } from "node:fs";
+import { mkdir, readdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { ROOT_CONTEXT } from "@opentelemetry/api";
 import type { HueClient } from "../client.js";
@@ -207,6 +207,80 @@ async function removeCaseFiles(directory: string): Promise<void> {
     });
   }
 }
+/** Targets run side by side; a case's evaluator-only files are written, scored and removed only
+ * while no target in this process runs. A directory that could not be removed refuses every later
+ * target until it is gone. */
+class GradingTurns {
+  private targets = 0;
+  private waiting = 0;
+  private scoring = false;
+  private readonly left = new Set<string>();
+  private wakers: (() => void)[] = [];
+
+  private changed(): void {
+    for (const wake of this.wakers.splice(0)) wake();
+  }
+
+  private wait(): Promise<void> {
+    return new Promise((wake) => this.wakers.push(wake));
+  }
+
+  /** Starts a target's turn and returns the function that ends it, safe to call twice. */
+  async target(): Promise<() => void> {
+    // A waiting grader goes first, so targets starting one after another cannot hold it off.
+    while (this.scoring || this.waiting) await this.wait();
+    for (const path of this.left) if (!existsSync(path)) this.left.delete(path);
+    if (this.left.size)
+      throw new Error(
+        `Evaluator-only files remain in ${[...this.left].sort()[0]}; remove them before running a target`,
+      );
+    this.targets++;
+    let ended = false;
+    return () => {
+      if (ended) return;
+      ended = true;
+      this.targets--;
+      this.changed();
+    };
+  }
+
+  /** Runs `grade` while no target runs, then removes `directory`; a removal that fails throws. */
+  async grading<T>(directory: string, grade: () => Promise<T>): Promise<T> {
+    this.waiting++;
+    try {
+      while (this.scoring || this.targets) await this.wait();
+    } finally {
+      this.waiting--;
+    }
+    this.scoring = true;
+    try {
+      let graded: T;
+      try {
+        graded = await grade();
+      } catch (error) {
+        // The grading failure is the one thrown; a directory left behind still refuses targets.
+        await this.remove(directory).catch(() => {});
+        throw error;
+      }
+      await this.remove(directory);
+      return graded;
+    } finally {
+      this.scoring = false;
+      this.changed();
+    }
+  }
+
+  private async remove(directory: string): Promise<void> {
+    try {
+      await rm(directory, { recursive: true, force: true });
+    } catch (error) {
+      this.left.add(directory);
+      throw error;
+    }
+  }
+}
+const turns = new GradingTurns();
+
 /** What a world case keeps when it ends early: the staged outputs its `uploading` checkpoint
  * resumes from, until `prepared` records their artifacts. It starts set until the saved
  * checkpoint is read, and is set again before that checkpoint is written, so a resume never finds
@@ -793,7 +867,9 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
           : {}),
       };
     };
-    /** Publish staged files, score with every verified file on disk and save the completion. */
+    /** Publish staged files, score with every verified file on disk and save the completion. The
+     * scorers' copies of evaluator-only files are fetched, scored and removed in a grading turn,
+     * so they are never on disk while any target runs. */
     async function prepare(
       file: string,
       saved: Uploading,
@@ -803,30 +879,37 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
       output: JsonValue | undefined,
     ): Promise<Prepared> {
       const needed = neededInputFiles(frozenCase.inputFiles, versions, options);
-      const inputs = needed.length
-        ? (await downloadCaseInputs(options.client, needed, caseDirectory)).all
-        : [];
       await uploadOutputFiles(options.client, saved.executionId, saved.files, () =>
         store.write(file, saved),
       );
       const outputs = localOutputFiles(saved.files);
       const primary = outputs.find((item) => item.primary);
-      const scores = await scoresFor(
-        versions,
-        {
-          inputs: frozenCase.inputs,
-          hasExpected: frozenCase.hasExpected,
-          ...(frozenCase.hasExpected ? { expected: frozenCase.expected! } : {}),
-          metadata: frozenCase.metadata,
-          hasOutput: saved.hasOutput,
-          ...(saved.hasOutput ? { output: output! } : {}),
-          executionState: saved.state,
-          ...(inputs.length || outputs.length ? { files: [...inputs, ...outputs] } : {}),
-        },
-        options,
-        saved.executionId,
-        pinsWorld(frozenCase),
-      );
+      const grade = async () => {
+        const inputs = needed.length
+          ? (await downloadCaseInputs(options.client, needed, caseDirectory)).all
+          : [];
+        return scoresFor(
+          versions,
+          {
+            inputs: frozenCase.inputs,
+            hasExpected: frozenCase.hasExpected,
+            ...(frozenCase.hasExpected ? { expected: frozenCase.expected! } : {}),
+            metadata: frozenCase.metadata,
+            hasOutput: saved.hasOutput,
+            ...(saved.hasOutput ? { output: output! } : {}),
+            executionState: saved.state,
+            ...(inputs.length || outputs.length ? { files: [...inputs, ...outputs] } : {}),
+          },
+          options,
+          saved.executionId,
+          pinsWorld(frozenCase),
+        );
+      };
+      const scores = needed.some(
+        (entry) => !(targetFileRoles as readonly string[]).includes(entry.role),
+      )
+        ? await turns.grading(join(caseDirectory, "evaluator-inputs"), grade)
+        : await grade();
       const complete: CompleteExecution = {
         idempotencyKey: randomUUID(),
         state: saved.state,
@@ -969,7 +1052,11 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
         await mkdir(outputDirectory, { recursive: true, mode: 0o700 });
         const failureSequenceBefore = options.hue.transport.getFailureSequence();
         let outcome: Uploading | undefined;
+        // Held from before the execution starts until the target settles, so a target refused
+        // for files left on disk spends no execution.
+        let endTarget = () => {};
         try {
+          endTarget = await turns.target();
           checkpoint = await options.hue.withSpan(
             "hue.experiment.case",
             async (span): Promise<Prepared> => {
@@ -1028,6 +1115,7 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
                   output = thrown.output;
                 options.hue.recordError(span.span, error);
               }
+              endTarget();
               // Output validation is outside the target catch: a successful target never becomes an agent error because upload serialization failed.
               if (output !== undefined) {
                 try {
@@ -1103,6 +1191,8 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
             await store.write(file, outcome);
           }
           throw error;
+        } finally {
+          endTarget();
         }
         files.keepOutputs = false;
         // End root before waiting for both OTLP signals. Export failure leaves the prepared checkpoint intact.
@@ -1294,11 +1384,22 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
       report.subjectIds.push(prepared.completion.subjectId);
       report.resultIds.push(...results);
     };
+    // Evaluator-only copies a process that stopped mid-grading left behind go before any target
+    // runs.
+    const entries = await readdir(filesRoot, { withFileTypes: true }).catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return [];
+        throw error;
+      },
+    );
+    for (const entry of entries)
+      if (entry.isDirectory() && /^(world-)?case-/.test(entry.name))
+        await turns.grading(join(filesRoot, entry.name, "evaluator-inputs"), async () => {});
     await pool(items, concurrency, async (item) => {
       // A world case's directory goes however the case ends, a forced exit included. An
       // interrupted upload keeps only the staged outputs it resumes from; inputs are downloaded
-      // anew for scoring. A direct case's directory stays for inspection, except the scorers'
-      // copies of evaluator-only files, which go too, so no later case's target finds them.
+      // anew for scoring. A direct case's directory stays for inspection; the scorers' copies of
+      // evaluator-only files go when its grading turn ends, or at a forced exit.
       const files: CaseFiles = { keepOutputs: true, directory: worldDirectoryOf(item.id) };
       const evaluatorInputs = join(directDirectoryOf(item.id), "evaluator-inputs");
       const untrack = onForcedExit(() => {
@@ -1312,7 +1413,6 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
         await releaseWorldFiles(files.directory, files.keepOutputs);
         throw error;
       } finally {
-        await removeCaseFiles(evaluatorInputs);
         untrack();
       }
     });

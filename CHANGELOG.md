@@ -15,6 +15,14 @@ refuses to publish a version without a matching entry below.
 - `hue world create --describe` lets Hue choose the apps when you omit `--apps`.
   A dry run or completed creation prints the selected apps and plan assumptions.
 
+#### Fixed
+
+- `runExperiment` writes, scores and removes a case's evaluator-only files while no target in
+  the process runs, so a case still inside its target can no longer read another case's
+  `org_template` or `evaluator_reference` copies. A removal that fails now fails the case and
+  refuses later targets until the directory is gone, and copies a stopped process left behind
+  are removed before the first target runs.
+
 ### [0.30.2] - 2026-11-13
 
 #### Added
