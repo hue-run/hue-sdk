@@ -6,9 +6,9 @@ import os
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Event, Lock
+from threading import Condition, Event, Lock
 from time import monotonic, sleep
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 from uuid import uuid4
 from weakref import WeakKeyDictionary
 
@@ -19,9 +19,10 @@ from ._checkpoint import CheckpointStore
 from ._failure import error_cause, error_type
 from ._files import (
     TARGET_FILE_ROLES,
+    EvaluatorFilesNotRemovedError,
     download_case_files,
     download_case_inputs,
-    remove_case_files,
+    remove_evaluator_files,
     verify_case_files,
 )
 from ._json import (
@@ -36,6 +37,8 @@ from ._json import (
 from .client import EvaluationClient
 from .scorers import invoke, persisted_score, score_locally, validate_bindings
 from .types import LocalFile, LocalScorer, RunnerReport, ScoreContext, TargetContext, TraceEvidence
+
+_T = TypeVar("_T")
 
 
 class UncertainExecutionError(RuntimeError):
@@ -392,6 +395,58 @@ def _needed_input_files(
     return [file for file in files if file["role"] in TARGET_FILE_ROLES]
 
 
+class _EvaluatorFileGate:
+    """Keeps one run's targets apart from evaluator-only files on disk. Every target holds it
+    shared; a case grading with those files holds it alone, from their download to their removal,
+    and a waiting grader holds back targets not yet started. A failed removal shuts it for good."""
+
+    def __init__(self) -> None:
+        self._condition = Condition()
+        self._targets = 0
+        self._graders = 0
+        self._failed: Path | None = None
+
+    def enter_target(self) -> Callable[[], None]:
+        """Count a target as running until the returned function is called."""
+        with self._condition:
+            self._condition.wait_for(lambda: self._failed is not None or not self._graders)
+            if self._failed is not None:
+                raise EvaluatorFilesNotRemovedError(self._failed)
+            self._targets += 1
+        left = Event()
+
+        def leave() -> None:
+            with self._condition:
+                if left.is_set():
+                    return
+                left.set()
+                self._targets -= 1
+                self._condition.notify_all()
+
+        return leave
+
+    def grade(self, directory: Path, grade: Callable[[], _T]) -> _T:
+        """Run ``grade`` while no target runs, then remove ``directory``, the files it saved."""
+        with self._condition:
+            self._graders += 1
+        try:
+            with self._condition:
+                self._condition.wait_for(lambda: not self._targets)
+            try:
+                return grade()
+            finally:
+                try:
+                    remove_evaluator_files(directory)
+                except EvaluatorFilesNotRemovedError:
+                    with self._condition:
+                        self._failed = self._failed or directory
+                    raise
+        finally:
+            with self._condition:
+                self._graders -= 1
+                self._condition.notify_all()
+
+
 def run_experiment(
     *,
     client: EvaluationClient,
@@ -488,41 +543,44 @@ def run_experiment(
         return True
 
     files_root = Path(os.path.abspath(files_directory or Path(checkpoint_directory) / "files"))
-
-    def execute(item: dict[str, Any]) -> None:
-        # The scorers' copies of evaluator-only files go however the case ends, so no later
-        # case's target finds them; the target's own copies stay for inspection.
-        try:
-            run_case(item)
-        finally:
-            remove_case_files(files_root / f"case-{uuid(item['id'])}" / "evaluator-inputs")
+    # The target's own copies stay for inspection; the scorers' copies of evaluator-only files go
+    # as soon as the case is graded.
+    gate = _EvaluatorFileGate()
 
     def prepare(
         file: str, finished: dict[str, Any], case: dict[str, Any], output: Any
     ) -> dict[str, Any]:
         """The scores and completion of a target that finished, saved as the ``prepared``
         checkpoint. The scorers' copies of evaluator-only files are fetched here, after the
-        target, so they are never on disk while it runs."""
+        target, while no target of this run runs, and removed once graded."""
         needed = _needed_input_files(case.get("inputFiles"), versions)
-        score_files: list[LocalFile] = (
-            download_case_inputs(client, needed, files_root / file)[0] if needed else []
-        )
         has_output = finished["hasOutput"]
-        scores = _scores(
-            versions,
-            {
-                "inputs": case["inputs"],
-                "has_expected": case["hasExpected"],
-                **({"expected": case["expected"]} if case["hasExpected"] else {}),
-                "metadata": case["metadata"],
-                "has_output": has_output,
-                **({"output": output} if has_output else {}),
-                "execution_state": finished["state"],
-                **({"files": score_files} if score_files else {}),
-            },
-            local,
-            persist_result_content,
-            schema_timeout_millis,
+
+        def score() -> list[dict[str, Any]]:
+            score_files: list[LocalFile] = (
+                download_case_inputs(client, needed, files_root / file)[0] if needed else []
+            )
+            return _scores(
+                versions,
+                {
+                    "inputs": case["inputs"],
+                    "has_expected": case["hasExpected"],
+                    **({"expected": case["expected"]} if case["hasExpected"] else {}),
+                    "metadata": case["metadata"],
+                    "has_output": has_output,
+                    **({"output": output} if has_output else {}),
+                    "execution_state": finished["state"],
+                    **({"files": score_files} if score_files else {}),
+                },
+                local,
+                persist_result_content,
+                schema_timeout_millis,
+            )
+
+        scores = (
+            gate.grade(files_root / file / "evaluator-inputs", score)
+            if any(entry["role"] not in TARGET_FILE_ROLES for entry in needed)
+            else score()
         )
         complete = {
             "idempotencyKey": str(uuid4()),
@@ -602,6 +660,8 @@ def run_experiment(
             )
             sequence_before = hue.export_failure_sequence()
             finished: dict[str, Any] | None = None
+            # Taken before the execution exists, so a shut gate spends no execution slot.
+            leave_target = gate.enter_target()
             try:
                 with hue.span(
                     "hue.experiment.case",
@@ -638,6 +698,8 @@ def run_experiment(
                     except Exception as error:
                         state, target_error = "error", error
                         span.record_error(error)
+                    finally:
+                        leave_target()
                     if output is not MISSING:
                         try:
                             json_value(output)
@@ -691,6 +753,8 @@ def run_experiment(
                         finished["trace"]["spans"] = ended
                         store.write(file, finished)
                 raise
+            finally:
+                leave_target()
             # The root has ended: the count of spans this case ended is what its receipt is held
             # to, saved before the flush so a resume can hold the receipt to it too.
             ended = hue.spans_ended(span.trace_id)
@@ -751,7 +815,12 @@ def run_experiment(
                 report.result_ids.extend(score["receipt"])
 
     try:
-        _pool(items, concurrency, execute)
+        # Evaluator-only copies a stopped run left behind go before any target starts.
+        if files_root.is_dir():
+            for case_directory in files_root.iterdir():
+                if case_directory.is_dir() and not case_directory.is_symlink():
+                    remove_evaluator_files(case_directory / "evaluator-inputs")
+        _pool(items, concurrency, run_case)
         if recovered_completion.is_set():
             recovered = rescore(
                 client=client,
@@ -828,31 +897,33 @@ def rescore(
             saved = {"scores": []}
         if saved is None:
             subject = client.get_subject(item["subjectId"])
-            files = (
-                download_case_files(
-                    client,
-                    subject["files"],
-                    files_root / f"subject-{uuid(item['subjectId'])}",
+            subject_directory = files_root / f"subject-{uuid(item['subjectId'])}"
+            try:
+                files = (
+                    download_case_files(client, subject["files"], subject_directory)
+                    if code_scorer_here and subject.get("files")
+                    else []
                 )
-                if code_scorer_here and subject.get("files")
-                else []
-            )
-            scores = _scores(
-                pending,
-                {
-                    "inputs": subject["inputs"],
-                    "has_output": subject["hasOutput"],
-                    "has_expected": subject["hasExpected"],
-                    **({"output": subject["output"]} if subject["hasOutput"] else {}),
-                    **({"expected": subject["expected"]} if subject["hasExpected"] else {}),
-                    "metadata": subject["metadata"],
-                    "execution_state": subject["executionState"],
-                    **({"files": files} if files else {}),
-                },
-                local,
-                persist_result_content,
-                schema_timeout_millis,
-            )
+                scores = _scores(
+                    pending,
+                    {
+                        "inputs": subject["inputs"],
+                        "has_output": subject["hasOutput"],
+                        "has_expected": subject["hasExpected"],
+                        **({"output": subject["output"]} if subject["hasOutput"] else {}),
+                        **({"expected": subject["expected"]} if subject["hasExpected"] else {}),
+                        "metadata": subject["metadata"],
+                        "execution_state": subject["executionState"],
+                        **({"files": files} if files else {}),
+                    },
+                    local,
+                    persist_result_content,
+                    schema_timeout_millis,
+                )
+            finally:
+                # The copies can hold evaluator-only files, which a later run's target must not
+                # find.
+                remove_evaluator_files(subject_directory)
             for score in scores:
                 score["payload"]["evaluationItemId"] = item["id"]
             saved = {"scores": scores}
