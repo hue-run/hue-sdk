@@ -17,7 +17,7 @@ import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Event, Lock, Thread, current_thread
+from threading import Barrier, Event, Lock, Thread, current_thread
 from time import sleep
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -112,10 +112,11 @@ def evaluation_receiver():
                     "id": case_id,
                     "externalKey": f"case-{case_id}",
                     "datasetVersionId": state.version_id,
-                    "inputs": state.inputs,
+                    "inputs": case.get("inputs", state.inputs),
                     "metadata": {},
                     "hasExpected": state.include_expected,
                     **({"expected": None} if state.include_expected else {}),
+                    **({"inputFiles": case["input_files"]} if case.get("input_files") else {}),
                 }
             if path.endswith(f"/items/{case_id}/start"):
                 case.setdefault(
@@ -2121,6 +2122,211 @@ def test_a_failed_scorer_file_download_after_the_target_resumes_without_running_
     assert calls["target"] == 1 and receiver.starts == 1
     assert calls["scorer"] == [[("source", chart), ("evaluator_reference", key)]]
     assert receiver.complete_body["output"] == "the answer"
+
+
+_EVALUATOR_ROLES = ("org_template", "evaluator_reference")
+
+
+def _files_root_from_target(context):
+    """The shared files directory above the path ``run_experiment`` handed this target."""
+    case_dir = context.files[0].path.parent.parent
+    if not (case_dir.name.startswith("case-") and case_dir.parent.name == "files"):
+        raise AssertionError(context.files[0].path)
+    return case_dir.parent
+
+
+def _evaluator_secrets_visible(context, secrets):
+    """Evaluator-only bytes this target can read under the shared files directory."""
+    visible = []
+    root = _files_root_from_target(context)
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        if data not in secrets:
+            continue
+        info = path.stat()
+        visible.append(
+            {
+                "case": context.item["id"],
+                "path": str(path.relative_to(root)),
+                "mode": info.st_mode & 0o777,
+                "same_user": info.st_uid == os.getuid(),
+                "bytes": data,
+            }
+        )
+    return visible
+
+
+def _local_seen_scorer(score):
+    return define_local_scorer(
+        source=inspect.getsource(score),
+        entrypoint="score",
+        metrics=[{"name": "seen", "type": "boolean"}],
+        score=score,
+    )
+
+
+def _score_seen():
+    return {"state": "scored", "metrics": [{"name": "seen", "value": True, "passed": True}]}
+
+
+def test_a_running_target_cannot_read_another_cases_evaluator_files(evaluation_receiver, tmp_path):
+    """Two cases overlap: one is still inside its target while the other is scored.
+
+    ``run_experiment`` defaults to 20 workers. Evaluator-only files are written for the
+    local scorer after a target returns and removed only when that case ends, so the case
+    still running can read them from the shared files directory it was given a path under.
+    """
+    receiver = evaluation_receiver
+    reader_id = str(uuid4())
+    key_a, template_a = b"evaluator-reference-case-a", b"organization-template-case-a"
+    key_b, template_b = b"evaluator-reference-case-b", b"organization-template-case-b"
+    secrets = {key_a, template_a, key_b, template_b}
+    source_a, source_b = b"agent-visible-chart-a", b"agent-visible-chart-b"
+    files_a = [
+        _pinned("source", "chart-a.png", "image/png", source_a),
+        _pinned("evaluator_reference", "key-a.txt", "text/plain", key_a),
+        _pinned("org_template", "org-a.txt", "text/plain", template_a),
+    ]
+    files_b = [
+        _pinned("source", "chart-b.png", "image/png", source_b),
+        _pinned("evaluator_reference", "key-b.txt", "text/plain", key_b),
+        _pinned("org_template", "org-b.txt", "text/plain", template_b),
+    ]
+    receiver.input_files = files_a
+    receiver.extra_cases[reader_id] = {"input_files": files_b}
+    receiver.artifacts = {
+        entry["artifactId"]: data
+        for entry, data in zip(
+            [*files_a, *files_b],
+            [source_a, key_a, template_a, source_b, key_b, template_b],
+            strict=True,
+        )
+    }
+    started, scanned = Barrier(2), Event()
+    leaked, scored = [], []
+
+    def custom_score(context):
+        seen = [(file.role, file.path.read_bytes()) for file in context.get("files", [])]
+        scored.append(seen)
+        # Hold the grader's copies until the other target has looked. A fix that never
+        # writes them while a target runs finds this event already set.
+        if any(role in _EVALUATOR_ROLES for role, _ in seen) and not scanned.wait(10):
+            raise TimeoutError("the other target never finished looking")
+        return _score_seen()
+
+    receiver.versions = [
+        {
+            "id": str(uuid4()),
+            "contentDigest": "d" * 64,
+            "definition": _local_seen_scorer(custom_score).definition,
+        }
+    ]
+
+    def target(inputs, context):
+        roles = [file.role for file in context.files]
+        assert roles == ["source"]
+        payload = json.dumps(context.item).encode()
+        assert all(secret not in payload for secret in secrets)
+        started.wait(10)
+        if context.item["id"] != reader_id:
+            return "finished"
+        try:
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                found = _evaluator_secrets_visible(context, secrets)
+                if found:
+                    leaked.extend(found)
+                    break
+                sleep(0.01)
+            return "still running"
+        finally:
+            scanned.set()
+
+    arguments = options(receiver, tmp_path, target)
+    arguments["concurrency"] = 2
+    arguments["scorers"] = [_local_seen_scorer(custom_score)]
+    try:
+        run_experiment(**arguments)
+    finally:
+        arguments["hue"].shutdown()
+    assert leaked == []
+    graded = [data for batch in scored for _role, data in batch]
+    assert key_a in graded and template_a in graded
+    assert key_b in graded and template_b in graded
+
+
+def test_a_failed_evaluator_file_delete_is_not_left_for_a_later_target(
+    evaluation_receiver, tmp_path
+):
+    """Cleanup that cannot remove evaluator-only files must not leave them for the next target.
+
+    Even at concurrency 1, ``remove_case_files`` only warns on ``OSError``. The next case's
+    target then reads the leftover answer key and organization template.
+    """
+    receiver = evaluation_receiver
+    later = str(uuid4())
+    key, template = b"evaluator-reference-leftover", b"organization-template-leftover"
+    secrets = {key, template}
+    source_a, source_b = b"agent-visible-chart-a", b"agent-visible-chart-b"
+    files_a = [
+        _pinned("source", "chart-a.png", "image/png", source_a),
+        _pinned("evaluator_reference", "key.txt", "text/plain", key),
+        _pinned("org_template", "org.txt", "text/plain", template),
+    ]
+    files_b = [_pinned("source", "chart-b.png", "image/png", source_b)]
+    receiver.input_files = files_a
+    receiver.extra_cases[later] = {"input_files": files_b}
+    receiver.artifacts = {
+        entry["artifactId"]: data
+        for entry, data in zip(
+            [*files_a, *files_b], [source_a, key, template, source_b], strict=True
+        )
+    }
+    leaked, locked, graded = [], [], []
+
+    def custom_score(context):
+        seen = [(file.role, file.path.read_bytes()) for file in context.get("files", [])]
+        graded.append(seen)
+        for file in context.get("files", []):
+            if file.role in _EVALUATOR_ROLES:
+                directory = file.path.parent
+                directory.chmod(0o555)
+                locked.append(directory)
+        return _score_seen()
+
+    local = _local_seen_scorer(custom_score)
+    receiver.versions = [
+        {"id": str(uuid4()), "contentDigest": "d" * 64, "definition": local.definition}
+    ]
+
+    def target(inputs, context):
+        assert [file.role for file in context.files] == ["source"]
+        assert all(secret not in json.dumps(context.item).encode() for secret in secrets)
+        if context.item["id"] == later:
+            leaked.extend(_evaluator_secrets_visible(context, secrets))
+        return "ok"
+
+    arguments = options(receiver, tmp_path, target)
+    arguments["concurrency"] = 1
+    arguments["scorers"] = [local]
+    try:
+        # A cleanup that fails has to stop the run. Swallowing it and continuing is the bug.
+        try:
+            run_experiment(**arguments)
+        except OSError:
+            pass
+    finally:
+        for directory in locked:
+            directory.chmod(0o700)
+        arguments["hue"].shutdown()
+    assert leaked == []
+    graded_bytes = [data for batch in graded for _role, data in batch]
+    assert key in graded_bytes and template in graded_bytes
 
 
 def test_a_pinned_file_that_does_not_match_its_manifest_never_starts_the_case(
