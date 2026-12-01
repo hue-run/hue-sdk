@@ -695,6 +695,9 @@ export interface Execution {
   id: string;
   /** Attempt number for the case, starting at 1. */
   attempt: number;
+  /** Which run of the case this attempt belongs to, 1 to the experiment's `repetitions`; absent
+   * on servers without repetitions, where every attempt is repetition 1. */
+  repetition?: number;
   /** Current state; `uncertain` means no outcome was saved. */
   state: TerminalState | "started" | "uncertain";
   /** OpenTelemetry trace ID declared for the attempt, or `null`. */
@@ -710,8 +713,12 @@ export interface ExperimentItem {
   externalKey: string;
   /** Whether a reference output is stored. */
   hasExpected: boolean;
-  /** Latest execution, or `null` before the first start. */
+  /** Latest execution, or `null` before the first start; repetition 1's when the experiment
+   * runs each case more than once. */
   execution: Execution | null;
+  /** The latest execution of each repetition started so far, in repetition order; absent on
+   * servers without repetitions. */
+  executions?: (Execution & { repetition: number })[];
 }
 /** Scoring progress for an experiment or a historical rescore. */
 export interface EvaluationRun {
@@ -770,6 +777,8 @@ export interface Experiment {
   evaluation: EvaluationRun;
   /** Cases in the frozen version. */
   caseCount: number;
+  /** How many times each case runs, 1 to 10; absent on servers without repetitions (1). */
+  repetitions?: number;
   /** When the experiment was finished, or `null`. */
   finishedAt: string | null;
   /** Case counts by execution state. */
@@ -839,6 +848,9 @@ export interface StartExecution {
   previousExecutionId?: string;
   /** Explicitly allow replacing a still-started (uncertain) attempt. */
   allowUncertainRetry?: boolean;
+  /** Which run of the case to start, 1 to the experiment's `repetitions`; omit for 1. Each
+   * repetition keeps its own attempts. */
+  repetition?: number;
 }
 /** Input for {@link EvaluationClient.completeExecution}. */
 export interface CompleteExecution {

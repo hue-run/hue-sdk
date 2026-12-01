@@ -184,6 +184,11 @@ export interface CaseVerdict {
   caseId: string;
   /** Caller-chosen case key. */
   externalKey: string;
+  /** Which run of the case the row is, when the experiment runs each case more than once:
+   * {@link collectExperimentVerdicts} then gives one row per case and repetition. */
+  repetition?: number;
+  /** The repetition's latest execution, or `null` before it started; set with `repetition`. */
+  executionId?: string | null;
   /** Subject scored for the case, or `null` before completion. */
   subjectId: string | null;
   /** `passed` and `failed` are scored verdicts; `error`, `skipped` and `pending` carry no verdict.
@@ -279,10 +284,9 @@ export function summarizeVerdicts(
   );
   const subjectByCase = new Map<string, string>();
   for (const subject of options.subjects ?? []) subjectByCase.set(subject.caseId, subject.id);
-  for (const item of options.experimentItems)
-    if (item.execution?.subjectId) subjectByCase.set(item.id, item.execution.subjectId);
   const cases: CaseVerdict[] = options.experimentItems.map((item) => {
-    const subjectId = subjectByCase.get(item.id) ?? null;
+    // The item's own execution first: a case repeated several times lists one item per repetition.
+    const subjectId = item.execution?.subjectId || subjectByCase.get(item.id) || null;
     const own = subjectId ? results.results.filter((result) => result.subjectId === subjectId) : [];
     const metrics = own.flatMap((result) =>
       result.metrics.map((metric) => ({ ...metric, scorerVersionId: result.scorerVersionId })),
@@ -460,6 +464,9 @@ export interface ExperimentVerdicts {
   runId: string;
   /** Scorer versions pinned by the experiment. */
   scorerVersionIds: string[];
+  /** How many times the experiment runs each case, when more than once: the summary then has a
+   * row per case and repetition, each with `repetition` and `executionId` set. */
+  repetitions?: number;
   /** Raw results and completeness. */
   results: VerdictResults;
   /** Per-case rows and totals. */
@@ -496,6 +503,39 @@ export async function collectExperimentVerdicts(
   const experimentItems = await allPages((after) =>
     client.listExperimentItems(experiment.id, { after }),
   );
+  const repetitions = experiment.repetitions ?? 1;
+  if (repetitions > 1) {
+    // One row per case and repetition, each linked through that repetition's latest execution.
+    // A server that runs repetitions lists every execution's subject, so none is read apart.
+    const units = Array.from({ length: repetitions }, (_, index) => index + 1).flatMap(
+      (repetition) =>
+        experimentItems.map((item) => ({
+          id: item.id,
+          externalKey: item.externalKey,
+          repetition,
+          execution:
+            item.executions?.find((execution) => execution.repetition === repetition) ?? null,
+        })),
+    );
+    const summary = summarizeVerdicts(results, {
+      experimentItems: units,
+      scorerVersionIds,
+      scorerVersions: experiment.evaluation.scorerVersions,
+    });
+    summary.cases = summary.cases.map((row, index) => ({
+      ...row,
+      repetition: units[index]!.repetition,
+      executionId: units[index]!.execution?.id ?? null,
+    }));
+    return {
+      experimentId: experiment.id,
+      runId: experiment.evaluation.id,
+      scorerVersionIds,
+      repetitions,
+      results,
+      summary,
+    };
+  }
   const linked = new Set(
     experimentItems.map((item) => item.execution?.subjectId).filter((id): id is string => !!id),
   );

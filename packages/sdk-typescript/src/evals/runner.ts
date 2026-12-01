@@ -243,6 +243,10 @@ export interface RunExperimentTargetContext {
   files: LocalFile[];
   /** A private scratch directory for this case; return generated files with `withFiles`. */
   outputDirectory: string;
+  /** Which run of the case this is, 1 to `repetitions`. */
+  repetition: number;
+  /** How many times the experiment runs each case. */
+  repetitions: number;
 }
 /** Options for {@link runExperiment}. */
 export interface RunExperimentOptions extends RunnerOptions {
@@ -313,6 +317,18 @@ export interface RunnerReport {
   resultIds: string[];
   /** Pins without a local implementation, left pending for their authorized executor. */
   deferredScorerVersionIds: string[];
+  /** Each execution completed or recovered by a {@link runExperiment} call, one per case and
+   * repetition, in completion order. */
+  executions?: {
+    /** Experiment case (item) ID. */
+    caseId: string;
+    /** Which run of the case, 1 to the experiment's `repetitions`. */
+    repetition: number;
+    /** The repetition's completed execution. */
+    executionId: string;
+    /** Its subject. */
+    subjectId: string;
+  }[];
   /** Cases completed as failed because their telemetry was not accepted, under
    * `traceNotAccepted: "fail_case"`; absent when there were none. */
   telemetryNotAccepted?: TelemetryNotAccepted[];
@@ -715,6 +731,18 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
   );
   if (items.length !== experiment.caseCount)
     throw new Error("Frozen experiment case count differs from API items");
+  const repetitions = experiment.repetitions ?? 1;
+  if (!Number.isSafeInteger(repetitions) || repetitions < 1)
+    throw new Error("Experiment repetitions must be a positive integer");
+  // Every case runs once per repetition: repetition 1 of every case first, then repetition 2.
+  const units = Array.from({ length: repetitions }, (_, index) =>
+    items.map((item) => ({ item, repetition: index + 1 })),
+  ).flat();
+  // A repetition after the first keeps its checkpoint and files apart; the first keeps the names
+  // a run without repetitions uses.
+  const suffix = (repetition: number) => (repetition > 1 ? `-r${repetition}` : "");
+  const caseFile = (itemId: string, repetition: number) =>
+    `case-${uuid(itemId)}${suffix(repetition)}`;
   const store = await CheckpointStore.acquire(options.checkpointDirectory, {
     kind: "experiment",
     projectId: project.id,
@@ -735,15 +763,25 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
     runId: experiment.evaluation.id,
     subjectIds: [],
     resultIds: [],
+    executions: [],
     deferredScorerVersionIds: versions
       .filter((version) => !executableHere(version.definition, options))
       .map((version) => version.id),
   };
   let recoveredCompletion = false;
-  const recoverCompletion = (execution: Execution) => {
+  const completed = (
+    caseId: string,
+    repetition: number,
+    executionId: string,
+    subjectId: string,
+  ) => {
+    report.subjectIds.push(subjectId);
+    report.executions!.push({ caseId, repetition, executionId, subjectId });
+  };
+  const recoverCompletion = (caseId: string, repetition: number, execution: Execution) => {
     if (!execution.subjectId || !["succeeded", "error", "cancelled"].includes(execution.state))
       return false;
-    report.subjectIds.push(execution.subjectId);
+    completed(caseId, repetition, execution.id, execution.subjectId);
     recoveredCompletion = true;
     return true;
   };
@@ -757,8 +795,8 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
     const sweep = "crash-sweep";
     if (store.reclaimed) await store.write(sweep, { pending: true });
     if ((await store.read<{ pending: boolean }>(sweep))?.pending) {
-      for (const item of items) {
-        const file = `case-${uuid(item.id)}`;
+      for (const { item, repetition } of units) {
+        const file = caseFile(item.id, repetition);
         const checkpoint = await store.read<CaseCheckpoint>(file).catch(() => undefined);
         if (checkpoint?.stage === "running" && !checkpoint.crashed)
           await store.write(file, { ...checkpoint, crashed: true });
@@ -858,12 +896,16 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
     // A case pinned to a world keeps its files apart and removes them when it ends: the agent's
     // copies of its inputs, its work, the evaluator's downloads and the staged outputs.
     // A retry gets its own, so an agent a dead run left behind cannot write into it.
-    const worldDirectoryOf = (itemId: string, attempt?: string) =>
-      join(filesRoot, `world-case-${uuid(itemId)}${attempt ? `-${uuid(attempt)}` : ""}`);
-    const directDirectoryOf = (itemId: string) => join(filesRoot, `case-${uuid(itemId)}`);
-    const runCase = async (item: (typeof items)[number], files: CaseFiles) => {
-      const file = `case-${uuid(item.id)}`;
-      const directDirectory = directDirectoryOf(item.id);
+    const worldDirectoryOf = (itemId: string, repetition: number, attempt?: string) =>
+      join(
+        filesRoot,
+        `world-case-${uuid(itemId)}${suffix(repetition)}${attempt ? `-${uuid(attempt)}` : ""}`,
+      );
+    const directDirectoryOf = (itemId: string, repetition: number) =>
+      join(filesRoot, caseFile(itemId, repetition));
+    const runCase = async (item: (typeof items)[number], repetition: number, files: CaseFiles) => {
+      const file = caseFile(item.id, repetition);
+      const directDirectory = directDirectoryOf(item.id, repetition);
       const caseDirectoryOf = (frozen: ExperimentCase) =>
         pinsWorld(frozen) ? files.directory : directDirectory;
       let checkpoint: CaseCheckpoint | undefined;
@@ -877,11 +919,13 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
       }
       files.keepOutputs = checkpoint?.stage === "uploading";
       if (checkpoint && "attempt" in checkpoint)
-        files.directory = worldDirectoryOf(item.id, checkpoint.attempt);
+        files.directory = worldDirectoryOf(item.id, repetition, checkpoint.attempt);
       // The frozen case, read once per case: the crash decision below and the start need it.
       let frozen: ExperimentCase | undefined;
       const frozenCaseOf = async () =>
-        (frozen ??= await options.client.getExperimentCase(experiment.id, item.id));
+        (frozen ??= await options.client.getExperimentCase(experiment.id, item.id, repetition));
+      // Each repetition's starts name it; the first's, like a run without repetitions, do not.
+      const slot = repetition > 1 ? { repetition } : {};
       let retryOf: string | undefined;
       // A case left running by a process that died here (recorded above, before anything was
       // read) is as interrupted as one the caller stopped; a fresh world isolates it from
@@ -903,7 +947,7 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
         // stopped attempt.
         await removeCaseFiles(files.directory);
         await removeCaseFiles(directDirectory);
-        files.directory = worldDirectoryOf(item.id, retryOf);
+        files.directory = worldDirectoryOf(item.id, repetition, retryOf);
       }
       if (checkpoint && checkpoint.stage !== "prepared" && checkpoint.stage !== "uploading") {
         if (checkpoint.stage === "serialization_failed")
@@ -914,9 +958,10 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
                 idempotencyKey: checkpoint.startKey,
                 traceExternalId: checkpoint.traceExternalId,
                 ...retry(checkpoint.previousExecutionId),
+                ...slot,
               })
             : await options.client.getExecution(checkpoint.executionId);
-        if (recoverCompletion(execution)) return;
+        if (recoverCompletion(item.id, repetition, execution)) return;
         throw new UncertainExecutionError(item.id, execution.id);
       }
       if (checkpoint?.stage === "uploading") {
@@ -936,9 +981,16 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
       }
       if (!checkpoint) {
         if (options.signal?.aborted) throw new TargetCancelledError();
-        if (item.execution && item.execution.id !== retryOf) {
-          if (recoverCompletion(item.execution)) return;
-          throw new UncertainExecutionError(item.id, item.execution.id);
+        // With repetitions, this repetition's own latest attempt; `execution` is the first's.
+        if (repetitions > 1 && !item.executions)
+          throw new Error("Hue did not list each repetition's execution");
+        const existing =
+          repetitions > 1
+            ? (item.executions!.find((entry) => entry.repetition === repetition) ?? null)
+            : item.execution;
+        if (existing && existing.id !== retryOf) {
+          if (recoverCompletion(item.id, repetition, existing)) return;
+          throw new UncertainExecutionError(item.id, existing.id);
         }
         const frozenCase = await frozenCaseOf();
         if (frozenCase.datasetVersionId !== version.id)
@@ -984,6 +1036,7 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
                 idempotencyKey: start.startKey,
                 traceExternalId: span.traceId,
                 ...retry(retryOf),
+                ...slot,
               });
               const attempt = retryOf ? { attempt: retryOf } : {};
               await store.write(file, { stage: "running", executionId: execution.id, ...attempt });
@@ -999,6 +1052,8 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
                   executionId: execution.id,
                   files: structuredClone(inputFiles),
                   outputDirectory,
+                  repetition,
+                  repetitions,
                 });
                 if (result instanceof TargetResult) {
                   output = result.output;
@@ -1088,7 +1143,11 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
             {
               parentContext: ROOT_CONTEXT,
               input: frozenCase.inputs,
-              attributes: { "hue.experiment.id": experiment.id, "hue.dataset.case.id": item.id },
+              attributes: {
+                "hue.experiment.id": experiment.id,
+                "hue.dataset.case.id": item.id,
+                ...(repetitions > 1 ? { "hue.case.repetition": repetition } : {}),
+              },
             },
           );
         } catch (error) {
@@ -1291,22 +1350,25 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
         save,
         versions,
       );
-      report.subjectIds.push(prepared.completion.subjectId);
+      completed(item.id, repetition, prepared.executionId, prepared.completion.subjectId);
       report.resultIds.push(...results);
     };
-    await pool(items, concurrency, async (item) => {
+    await pool(units, concurrency, async ({ item, repetition }) => {
       // A world case's directory goes however the case ends, a forced exit included. An
       // interrupted upload keeps only the staged outputs it resumes from; inputs are downloaded
       // anew for scoring. A direct case's directory stays for inspection, except the scorers'
       // copies of evaluator-only files, which go too, so no later case's target finds them.
-      const files: CaseFiles = { keepOutputs: true, directory: worldDirectoryOf(item.id) };
-      const evaluatorInputs = join(directDirectoryOf(item.id), "evaluator-inputs");
+      const files: CaseFiles = {
+        keepOutputs: true,
+        directory: worldDirectoryOf(item.id, repetition),
+      };
+      const evaluatorInputs = join(directDirectoryOf(item.id, repetition), "evaluator-inputs");
       const untrack = onForcedExit(() => {
         releaseWorldFilesSync(files.directory, files.keepOutputs);
         rmSync(evaluatorInputs, { recursive: true, force: true });
       });
       try {
-        await runCase(item, files);
+        await runCase(item, repetition, files);
         await releaseWorldFiles(files.directory, false);
       } catch (error) {
         await releaseWorldFiles(files.directory, files.keepOutputs);
