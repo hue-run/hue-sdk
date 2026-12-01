@@ -90,6 +90,16 @@ saved subjects. `createRun` accepts `evalSetVersionId` and
 version IDs. A run ID and a scoring ID identify different records. The methods
 use the existing v1 paths and leave existing runner entry points callable.
 
+`createExperiment({ ..., repetitions })` (1 to 10, default 1) runs each case that many times in
+one experiment. `runExperiment` runs every case once per repetition, `concurrency` at a time across
+all of them. Each repetition is its own execution with its own attempts and checkpoint. The target
+context carries `repetition` and `repetitions`, and the case span carries `hue.case.repetition`.
+`report.executions` lists each completed execution with its case and repetition.
+`runSimulation` takes `repetitions` in a `pins` definition and gives each repetition a fresh world.
+`collectExperimentVerdicts` then returns one summary row per case and repetition, each with
+`repetition` and `executionId`, and sets `repetitions`. A Hue deployment without repetitions
+refuses the field with HTTP 400.
+
 Create another experiment with the same frozen version and different `config` to compare configurations. The runner reads the exact experiment case/version and scorer definitions; it never resolves a mutable latest version. `rescore` accepts an existing evaluation-run ID and has no target callback. Subject IDs refer to immutable saved outputs and trace evidence.
 
 `rescore` preserves terminal scores already recorded for each item and evaluator version,

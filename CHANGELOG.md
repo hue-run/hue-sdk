@@ -14,6 +14,19 @@ refuses to publish a version without a matching entry below.
 
 - `hue world create --describe` lets Hue choose the apps when you omit `--apps`.
   A dry run or completed creation prints the selected apps and plan assumptions.
+- `hue eval --repeat <n>` runs each case of a one-shot run n times (1 to 10) in one run, each
+  repetition its own execution and, for a world case, a fresh world. The table prints each case's
+  passes out of n and its pass rate, and the summary prints
+  `Pass rate 80% (4/5) · 0 of 1 case passed every repetition`. A case passes when every
+  repetition passes, or at least `--min-pass-rate <r>` of them. `--json`, `--baseline` and
+  `--check` read the repetitions. `--worker` and `--ci` refuse `--repeat`.
+- `createExperiment` takes `repetitions`, and so does a `pins` definition of `runSimulation`.
+  `runExperiment` runs each case once per repetition within `concurrency`, gives the target
+  `repetition` and `repetitions`, and reports each completed execution in `report.executions`.
+  `collectExperimentVerdicts` returns one row per case and repetition.
+- **Wire** An experiment that repeats its cases is created with `repetitions`. Each start after
+  the first repetition sends `repetition`, each case read `?repetition=<k>`, and each case span
+  carries `hue.case.repetition`. A run without repetitions sends what it sent before.
 
 ### [0.30.2] - 2026-11-13
 
