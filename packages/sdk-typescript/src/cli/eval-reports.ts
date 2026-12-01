@@ -15,8 +15,9 @@ export type EvalReportCategory =
   | "incomplete"
   | "cancelled";
 type Verdict = EvalGateReceipt["verdict"];
-/** A case's outcome in one trial; `undecided` covers missing, pending, errored and inconclusive. */
-type TrialCaseState = "passed" | "failed" | "undecided";
+/** A case's outcome in one trial or repetition; `undecided` covers missing, pending, errored and
+ * inconclusive. */
+export type TrialCaseState = "passed" | "failed" | "undecided";
 /** The CLI's gate over several trials, each an ordinary server-receipted run. */
 export interface TrialGate {
   kind: "trials";
@@ -89,7 +90,22 @@ export function evalReport(invocation?: EvalInvocation): EvalReport {
  * slash between identifiers. shortcut: the product can sit one unit in the last place below the
  * quotient (5/6, 5/7 and 7/9 among trial counts), so a minimum set to exactly that double fails
  * the case; compare as integers if a configuration ever needs such a minimum. */
-const rate = (passes: number, scored: number) => (scored ? passes * scored ** -1 : null);
+export const rate = (passes: number, scored: number) => (scored ? passes * scored ** -1 : null);
+
+/** One case's runs, trials or repetitions alike: it passes when every run is decided and its
+ * passes over scored runs reach `minPassRate`. */
+export function caseRates(states: TrialCaseState[], minPassRate: number) {
+  const passes = states.filter((state) => state === "passed").length;
+  const scored = passes + states.filter((state) => state === "failed").length;
+  const passRate = rate(passes, scored);
+  return {
+    passes,
+    scored,
+    total: states.length,
+    passRate,
+    passed: scored === states.length && passRate !== null && passRate >= minPassRate,
+  };
+}
 
 /** Reads one case's outcome from a trial's receipt evidence. A passing receipt passes every case;
  * in a failing one a case fails on a failing metric or threshold and passes only when every
@@ -145,18 +161,8 @@ export function trialReport(invocations: EvalInvocation[], minPassRate: number):
   ];
   const cases = caseIds.map((caseId) => {
     const states = invocations.map((invocation) => caseOutcome(invocation, caseId));
-    const passes = states.filter((state) => state === "passed").length;
-    const scored = passes + states.filter((state) => state === "failed").length;
-    const passRate = rate(passes, scored);
-    return {
-      caseId,
-      passes,
-      scored,
-      trials: states.length,
-      passRate,
-      passed: scored === states.length && passRate !== null && passRate >= minPassRate,
-      states,
-    };
+    const { passes, scored, total, passRate, passed } = caseRates(states, minPassRate);
+    return { caseId, passes, scored, trials: total, passRate, passed, states };
   });
   const reasons: string[] = [];
   invocations.forEach((invocation, index) => {

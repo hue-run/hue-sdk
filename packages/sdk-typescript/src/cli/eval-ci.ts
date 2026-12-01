@@ -212,6 +212,10 @@ export async function runCiEvalCommand(argv: string[], execute: ExecuteCiRun): P
   process.on("SIGINT", interrupt);
   process.on("SIGTERM", interrupt);
   try {
+    if (argv.includes("--repeat"))
+      throw new ConfigurationError(
+        "--repeat applies to one-shot runs; with --ci, --trials runs the selection several times",
+      );
     let parsed;
     try {
       parsed = parseArgs({
