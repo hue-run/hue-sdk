@@ -2,12 +2,13 @@ import type { ServerWebSocket } from "bun";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 
-// Standalone bridge v1. Requires Bun 1.3.9 or later.
+// Standalone bridge v2. Requires Bun 1.3.9 or later.
 
 const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const APP_TOKEN = /^xapp-hue-[A-Za-z0-9_-]{43}$/;
 const WORLD_TOKEN = /^hue_world_[A-Za-z0-9_-]{1,1024}\.[A-Za-z0-9_-]{43}$/;
 const ACK_MS = 3_000;
+const MAX_ACK_BODY_BYTES = 65_536;
 const PULL_WAIT_MS = 20_000;
 
 type Config = {
@@ -46,32 +47,66 @@ function parseDelivery(body: unknown, config: Config) {
     !isObject(delivery.request.headers)
   )
     throw new BridgeError("Hue returned a delivery outside the configured World and subscription");
-  if (delivery.kind !== "url_verification" && delivery.kind !== "event_callback")
-    throw new BridgeError("Use a Slack listen subscription for Events API events");
-  const payload: unknown = JSON.parse(delivery.request.body);
-  if (!isObject(payload)) throw new BridgeError("Hue returned an invalid Slack payload");
-  if (delivery.kind === "url_verification" && payload.type === "url_verification") {
-    if (typeof payload.challenge !== "string")
-      throw new BridgeError("Hue returned an invalid challenge");
-    return { id: delivery.deliveryId, kind: "challenge" as const, challenge: payload.challenge };
+  const { kind, deliveryId: id } = delivery;
+  const { body: requestBody, headers } = delivery.request;
+  let payload: unknown;
+  switch (kind) {
+    case "slash_command":
+      payload = Object.fromEntries(new URLSearchParams(requestBody));
+      break;
+    case "interactivity":
+      payload = JSON.parse(new URLSearchParams(requestBody).get("payload") ?? "null");
+      break;
+    case "url_verification":
+    case "event_callback":
+      payload = JSON.parse(requestBody);
+      break;
+    default:
+      throw new BridgeError("Hue returned an unsupported Slack delivery kind");
   }
-  if (delivery.kind !== "event_callback" || payload.type !== "event_callback")
-    throw new BridgeError("Hue returned an invalid Slack event callback");
-  if (payload.api_app_id !== config.appId || !isObject(payload.event))
+  if (!isObject(payload)) throw new BridgeError("Hue returned an invalid Slack payload");
+  if (kind === "url_verification") {
+    if (payload.type !== "url_verification" || typeof payload.challenge !== "string")
+      throw new BridgeError("Hue returned an invalid challenge");
+    return { id, kind: "challenge" as const, challenge: payload.challenge };
+  }
+  if (payload.api_app_id !== config.appId)
     throw new BridgeError("Hue returned an event outside the configured Slack app");
-  // The listen request's deprecated verification token is specific to HTTP delivery.
-  const { token: _token, ...eventPayload } = payload;
-  const retryReason = delivery.request.headers["x-slack-retry-reason"];
+  // The deprecated verification token belongs to the signed HTTP request.
+  const { token: _token, ...socketPayload } = payload;
+  if (kind === "slash_command" && typeof payload.command === "string") {
+    return {
+      id,
+      kind: "socket" as const,
+      frame: { type: "slash_commands", accepts_response_payload: true, payload: socketPayload },
+    };
+  }
+  if (
+    kind === "interactivity" &&
+    (payload.type === "block_actions" || payload.type === "view_submission")
+  ) {
+    return {
+      id,
+      kind: "socket" as const,
+      frame: { type: "interactive", accepts_response_payload: true, payload: socketPayload },
+    };
+  }
+  if (kind !== "event_callback" || payload.type !== "event_callback" || !isObject(payload.event))
+    throw new BridgeError("Hue returned an invalid Slack socket payload");
+  const retryReason = headers["x-slack-retry-reason"];
   return {
-    id: delivery.deliveryId,
-    kind: "event" as const,
-    payload: eventPayload,
-    retry:
-      typeof delivery.retryNum === "number" &&
+    id,
+    kind: "socket" as const,
+    frame: {
+      type: "events_api",
+      accepts_response_payload: false,
+      payload: socketPayload,
+      ...(typeof delivery.retryNum === "number" &&
       delivery.retryNum > 0 &&
       typeof retryReason === "string"
         ? { retry_attempt: delivery.retryNum, retry_reason: retryReason }
-        : {},
+        : {}),
+    },
   };
 }
 
@@ -102,7 +137,11 @@ export function startSlackSocketBridge(config: Config) {
   let activeSocket: Socket | undefined;
   let ticket: { value: string; expiresAt: number } | undefined;
   let pending:
-    | { socket: Socket; envelopeId: string; finish: (result: Answer["outcome"]) => void }
+    | {
+        socket: Socket;
+        envelopeId: string;
+        finish: (result: Answer["outcome"], payload?: unknown) => void;
+      }
     | undefined;
   let deliveryLoop = Promise.resolve();
   let stopping = false;
@@ -120,7 +159,7 @@ export function startSlackSocketBridge(config: Config) {
 
   function dispatch(
     socket: Socket,
-    delivery: Extract<NonNullable<ReturnType<typeof parseDelivery>>, { kind: "event" }>,
+    delivery: Extract<NonNullable<ReturnType<typeof parseDelivery>>, { kind: "socket" }>,
   ) {
     return new Promise<Answer>((resolve) => {
       if (socket.data.signal.aborted) {
@@ -130,7 +169,24 @@ export function startSlackSocketBridge(config: Config) {
       const startedAt = performance.now();
       const envelopeId = randomUUID();
       const timer = setTimeout(() => finish("timeout"), ACK_MS);
-      function finish(result: Answer["outcome"]) {
+      function finish(result: Answer["outcome"], payload?: unknown) {
+        let body: string | undefined;
+        if (
+          result === "response" &&
+          delivery.frame.accepts_response_payload &&
+          payload !== undefined
+        ) {
+          if (!isObject(payload)) return;
+          // Bolt sends an empty object for ack() with no reply.
+          if (Object.keys(payload).length > 0) {
+            try {
+              body = JSON.stringify(payload);
+            } catch {
+              return;
+            }
+            if (Buffer.byteLength(body) > MAX_ACK_BODY_BYTES) return;
+          }
+        }
         clearTimeout(timer);
         pending = undefined;
         const durationMs = Math.floor(performance.now() - startedAt);
@@ -138,7 +194,7 @@ export function startSlackSocketBridge(config: Config) {
           resolve(
             durationMs > ACK_MS
               ? { outcome: "timeout", durationMs: ACK_MS }
-              : { outcome: "response", status: 200, durationMs },
+              : { outcome: "response", status: 200, durationMs, body },
           );
         } else {
           resolve({ outcome: result, durationMs: Math.min(durationMs, ACK_MS) });
@@ -148,11 +204,8 @@ export function startSlackSocketBridge(config: Config) {
       if (
         socket.send(
           JSON.stringify({
-            type: "events_api",
             envelope_id: envelopeId,
-            accepts_response_payload: false,
-            payload: delivery.payload,
-            ...delivery.retry,
+            ...delivery.frame,
           }),
         ) === 0
       )
@@ -236,7 +289,7 @@ export function startSlackSocketBridge(config: Config) {
       return new Response(null, { status: 400 });
     },
     websocket: {
-      maxPayloadLength: 4_096,
+      maxPayloadLength: MAX_ACK_BODY_BYTES + 1_024,
       open(socket) {
         activeSocket = socket;
         socket.send(
@@ -267,7 +320,8 @@ export function startSlackSocketBridge(config: Config) {
         } catch {
           return;
         }
-        if (isObject(ack) && ack.envelope_id === pending.envelopeId) pending.finish("response");
+        if (isObject(ack) && ack.envelope_id === pending.envelopeId)
+          pending.finish("response", ack.payload);
       },
       close(socket) {
         activeSocket = undefined;

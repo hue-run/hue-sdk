@@ -1,38 +1,28 @@
 # Slack Socket Mode bridge for Hue Worlds
 
-Run a Slack Events API bot against one Hue World from a workstation or a CI job. The bridge uses
+Run a Slack Socket Mode bot against one Hue World from a workstation or a CI job. The bridge uses
 Bun 1.3.9 or later. Save [bridge.ts](bridge.ts) from the pinned source revision. The bridge has
 no package dependencies. The Bolt configuration below is verified with `@slack/bolt@5.1.0`
 on Node 24.
 
-The bridge handles Events API subscriptions such as `app_mention` and `message.im`. Slash commands,
-button actions, modal submissions, and their acknowledgement payloads require HTTP delivery.
-Run the bridge and bot on the same host or in the same network namespace. Each bridge supports
-one World with one Slack account and one connected bot.
-
-## Get the bridge
-
-Clone the SDK repository and open the example directory. For a reproducible CI setup, pin the
-commit you use.
-
-```sh
-git clone https://github.com/hue-run/hue-sdk.git
-cd hue-sdk/examples/slack-socket-mode
-```
+The bridge delivers Events API events, slash commands, Block Kit button actions, and modal
+submissions. Run the bridge and bot on the same host or in the same network namespace. Each
+bridge supports one World with one Slack account and one connected bot.
 
 ## Configure the bridge
 
 1. Start a Hue World with a Slack bot principal. Keep the World API's instance ID,
    `HUE_WORLD_TOKEN`, and `HUE_SIM_SLACK_WEB_API_URL`.
 2. Use a project-write key to send `POST /api/v1/event-subscriptions` with the following body.
-   Keep the returned subscription ID. The bridge only needs the World token at runtime.
+   Include the subscriptions your bot handles and keep the returned subscription ID.
+   The bridge only needs the World token at runtime.
 
    ```json
    {
      "worldId": "<instance ID>",
      "provider": "slack",
      "delivery": "listen",
-     "events": ["app_mention", "message.im"]
+     "events": ["app_mention", "message.im", "slash_commands", "interactivity"]
    }
    ```
 
@@ -67,7 +57,8 @@ cd hue-sdk/examples/slack-socket-mode
 
 ## Connect the bot
 
-If you are starting a new Bolt app, install `@slack/bolt@5.1.0`.
+If you are starting a new Bolt app, install `@slack/bolt@5.1.0` and `undici@7.30.2`.
+This Undici version supplies the heartbeat support used by the Socket Mode client.
 
 Use the bridge for `apps.connections.open` and the World Slack Web API URL for bot methods such
 as `chat.postMessage`. Keep the trailing slash on both URLs.
@@ -89,6 +80,10 @@ app.event("app_mention", async ({ event, say }) => {
   await say({ text: "Hello from the World", thread_ts: event.ts });
 });
 
+app.command("/report", async ({ command, ack }) => {
+  await ack({ text: `Report requested for ${command.text}` });
+});
+
 await app.start();
 ```
 
@@ -97,6 +92,12 @@ After the bot connects, use a project-write key to read
 `verified` before sending a test mention from the World. The bridge answers the listen
 verification challenge when the bot has opened the socket.
 
+A slash command's `ack({ text })` posts an immediate reply. A button's `ack()` confirms the click.
+Use `respond()` to reply to a message button through its response URL, or use the Slack Web API
+to open a modal with the button's trigger ID. A modal submission's `ack({ response_action, ... })`
+applies the requested action. An empty `ack()` closes the submitted modal. Keep acknowledgement
+bodies within 64 KiB.
+
 The bridge stops pulling when the bot disconnects. Reconnect with a fresh URL from
-`apps.connections.open`. A delivery with no acknowledgement in three seconds follows the World
-subscription's retry schedule.
+`apps.connections.open`. An Events API delivery with no acknowledgement in three seconds follows
+the World's retry schedule. Hue records a timed-out command or interaction as failed.
