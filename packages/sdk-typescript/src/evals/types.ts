@@ -718,7 +718,10 @@ export interface ExperimentItem {
   execution: Execution | null;
   /** The latest execution of each repetition started so far, in repetition order; absent on
    * servers without repetitions. */
-  executions?: (Execution & { repetition: number })[];
+  executions?: (Execution & {
+    /** Which run of the case this execution is, from 1. */
+    repetition: number;
+  })[];
 }
 /** Scoring progress for an experiment or a historical rescore. */
 export interface EvaluationRun {
