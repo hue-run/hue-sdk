@@ -19,6 +19,10 @@ The maintained source for proving changes to `examples/`. Read this index, then 
 
 ## Features
 
+- [Slack Socket Mode](../../../../examples/slack-socket-mode/README.md): run the standalone bridge
+  with Bun 1.3.9 or later and Bolt 5.1.0 on Node 24. In an isolated Hue World, verify a listen
+  subscription, send a mention, then read the acknowledged delivery and the reply in its thread.
+
 - [world-lifecycle-hooks](./world-lifecycle-hooks.md): standalone typed login outcomes, durable application delivery and cleanup after a World seals; uses its own synthetic MCP server instead of the shared OTLP stub.
 
 - [reference-chatbot](./reference-chatbot.md): streaming chat, tool call, controlled error and telemetry acknowledgement.
