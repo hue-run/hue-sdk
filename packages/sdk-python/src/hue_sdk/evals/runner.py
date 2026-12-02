@@ -35,7 +35,15 @@ from ._json import (
 )
 from .client import EvaluationClient
 from .scorers import invoke, persisted_score, score_locally, validate_bindings
-from .types import LocalFile, LocalScorer, RunnerReport, ScoreContext, TargetContext, TraceEvidence
+from .types import (
+    LocalFile,
+    LocalScorer,
+    RunnerExecution,
+    RunnerReport,
+    ScoreContext,
+    TargetContext,
+    TraceEvidence,
+)
 
 
 class UncertainExecutionError(RuntimeError):
@@ -217,9 +225,7 @@ def _pages(
         cursors.add(after)
 
 
-def _pool(
-    items: list[dict[str, Any]], concurrency: int, execute: Callable[[dict[str, Any]], None]
-) -> None:
+def _pool(items: list[Any], concurrency: int, execute: Callable[[Any], None]) -> None:
     iterator = iter(items)
     lock, stopped = Lock(), Event()
     failures: list[BaseException] = []
@@ -451,6 +457,35 @@ def run_experiment(
     items = _pages(lambda after: client.list_experiment_items(experiment_id, after=after))
     if len(items) != experiment["caseCount"]:
         raise ValueError("Frozen experiment case count differs from its API items.")
+    repetitions = experiment.get("repetitions", 1)
+    if type(repetitions) is not int or repetitions < 1:
+        raise ValueError("Experiment repetitions must be a positive integer.")
+    if repetitions > 1 and any("executions" not in item for item in items):
+        raise ValueError(
+            "This Hue server does not report each repetition's execution; it cannot run an "
+            "experiment that repeats its cases."
+        )
+    # Every case runs once per repetition: repetition 1 of every case first, then repetition 2.
+    units = [(item, repetition) for repetition in range(1, repetitions + 1) for item in items]
+
+    def case_file(item_id: str, repetition: int) -> str:
+        """A repetition after the first keeps its checkpoint and files apart; the first keeps the
+        names a run without repetitions uses, so its checkpoints resume unchanged."""
+        return f"case-{uuid(item_id)}" + (f"-r{repetition}" if repetition > 1 else "")
+
+    def prior_execution(item: dict[str, Any], repetition: int) -> dict[str, Any] | None:
+        """The repetition's latest execution the server reports, or None before its start."""
+        if repetitions == 1:
+            return item["execution"]
+        return next(
+            (
+                execution
+                for execution in item["executions"]
+                if execution.get("repetition", 1) == repetition
+            ),
+            None,
+        )
+
     evidence = {
         "mode": trace_evidence.mode,
         **({"reason": trace_evidence.reason} if trace_evidence.mode == "omit" else {}),
@@ -475,7 +510,7 @@ def run_experiment(
     report_lock = Lock()
     recovered_completion = Event()
 
-    def recover_completion(execution: dict[str, Any]) -> bool:
+    def recover_completion(execution: dict[str, Any], case_id: str, repetition: int) -> bool:
         if not execution.get("subjectId") or execution["state"] not in (
             "succeeded",
             "error",
@@ -484,18 +519,22 @@ def run_experiment(
             return False
         with report_lock:
             report.subject_ids.append(execution["subjectId"])
+            report.executions.append(
+                RunnerExecution(case_id, repetition, execution["id"], execution["subjectId"])
+            )
         recovered_completion.set()
         return True
 
     files_root = Path(os.path.abspath(files_directory or Path(checkpoint_directory) / "files"))
 
-    def execute(item: dict[str, Any]) -> None:
+    def execute(unit: tuple[dict[str, Any], int]) -> None:
+        item, repetition = unit
         # The scorers' copies of evaluator-only files go however the case ends, so no later
         # case's target finds them; the target's own copies stay for inspection.
         try:
-            run_case(item)
+            run_case(item, repetition)
         finally:
-            remove_case_files(files_root / f"case-{uuid(item['id'])}" / "evaluator-inputs")
+            remove_case_files(files_root / case_file(item["id"], repetition) / "evaluator-inputs")
 
     def prepare(
         file: str, finished: dict[str, Any], case: dict[str, Any], output: Any
@@ -547,8 +586,8 @@ def run_experiment(
         store.write(file, prepared)
         return prepared
 
-    def run_case(item: dict[str, Any]) -> None:
-        file = f"case-{uuid(item['id'])}"
+    def run_case(item: dict[str, Any], repetition: int) -> None:
+        file = case_file(item["id"], repetition)
         case_directory = files_root / file
         checkpoint = store.read(file)
         if checkpoint is not None and checkpoint["stage"] == "finished":
@@ -557,7 +596,7 @@ def run_experiment(
             # is reported as uncertain instead of guessed.
             if checkpoint["hasOutput"] and "output" not in checkpoint:
                 raise UncertainExecutionError(item["id"], checkpoint["executionId"])
-            case = client.get_experiment_case(experiment_id, item["id"])
+            case = client.get_experiment_case(experiment_id, item["id"], repetition=repetition)
             checkpoint = prepare(file, checkpoint, case, checkpoint.get("output", MISSING))
         if checkpoint is not None and checkpoint["stage"] != "prepared":
             if checkpoint["stage"] == "serialization_failed":
@@ -568,19 +607,21 @@ def run_experiment(
                     item["id"],
                     idempotency_key=checkpoint["startKey"],
                     trace_external_id=checkpoint["traceExternalId"],
+                    repetition=repetition,
                 )
                 if checkpoint["stage"] == "starting"
                 else client.get_execution(checkpoint["executionId"])
             )
-            if recover_completion(execution):
+            if recover_completion(execution, item["id"], repetition):
                 return
             raise UncertainExecutionError(item["id"], execution["id"])
         if checkpoint is None:
-            if item["execution"] is not None:
-                if recover_completion(item["execution"]):
+            prior = prior_execution(item, repetition)
+            if prior is not None:
+                if recover_completion(prior, item["id"], repetition):
                     return
-                raise UncertainExecutionError(item["id"], item["execution"]["id"])
-            case = client.get_experiment_case(experiment_id, item["id"])
+                raise UncertainExecutionError(item["id"], prior["id"])
+            case = client.get_experiment_case(experiment_id, item["id"], repetition=repetition)
             if case["datasetVersionId"] != version["id"]:
                 raise ValueError("Case is not from the pinned dataset version.")
             # Validate before creating a remote execution. SDK/input failures are
@@ -609,6 +650,7 @@ def run_experiment(
                     attributes={
                         "hue.experiment.id": experiment_id,
                         "hue.dataset.case.id": item["id"],
+                        **({"hue.case.repetition": repetition} if repetitions > 1 else {}),
                     },
                 ) as span:
                     span.set_input(case["inputs"])
@@ -623,6 +665,7 @@ def run_experiment(
                         item["id"],
                         idempotency_key=start["startKey"],
                         trace_external_id=span.trace_id,
+                        repetition=repetition,
                     )
                     store.write(file, {"stage": "running", "executionId": execution["id"]})
                     state, output, target_error = "succeeded", MISSING, None
@@ -630,7 +673,14 @@ def run_experiment(
                         output = invoke(
                             target,
                             target_inputs,
-                            TargetContext(target_config, target_case, span, tuple(target_files)),
+                            TargetContext(
+                                target_config,
+                                target_case,
+                                span,
+                                tuple(target_files),
+                                repetition,
+                                repetitions,
+                            ),
                         )
                     except asyncio.CancelledError as error:
                         state = "cancelled"
@@ -747,11 +797,19 @@ def run_experiment(
         _upload(client, report.run_id, checkpoint["scores"], save)
         with report_lock:
             report.subject_ids.append(checkpoint["completion"]["subjectId"])
+            report.executions.append(
+                RunnerExecution(
+                    item["id"],
+                    repetition,
+                    checkpoint["executionId"],
+                    checkpoint["completion"]["subjectId"],
+                )
+            )
             for score in checkpoint["scores"]:
                 report.result_ids.extend(score["receipt"])
 
     try:
-        _pool(items, concurrency, execute)
+        _pool(units, concurrency, execute)
         if recovered_completion.is_set():
             recovered = rescore(
                 client=client,

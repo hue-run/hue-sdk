@@ -2242,10 +2242,25 @@ No registry release is claimed until publication and registry acceptance complet
 
 ## hue-run (Python)
 
-### Unreleased
+### [0.16.0] - 2026-12-02
 
 #### Added
 
+- `run_experiment` runs an experiment that repeats its cases: every case runs once per
+  repetition inside the one experiment, each repetition its own execution with its own retry
+  chain, checkpoint and files. `TargetContext` gains `repetition` and `repetitions`, the case
+  span carries `hue.case.repetition`, and `RunnerReport.executions` lists each completed
+  `RunnerExecution` (case, repetition, execution and subject). A repetition after the first
+  keeps its checkpoint apart (`case-<id>-r<k>`), so checkpoints of runs without repetitions
+  resume unchanged. Against a server that does not report each repetition's execution,
+  `run_experiment` refuses a repeated experiment before starting anything.
+- `create_experiment(repetitions=)` and `create_run(repetitions=)` (1 to 10) create such an
+  experiment, as `hue eval --repeat` does from the TypeScript CLI. `start_execution(repetition=)`,
+  `start_run_execution(repetition=)`, `get_experiment_case(repetition=)` and
+  `get_run_case(repetition=)` name the repetition.
+- **Wire** Creating an experiment sends `repetitions`, a start sends `repetition` and a case read
+  sends `?repetition=` only when the value is above 1, so requests of runs without repetitions are
+  unchanged and older servers accept them.
 - `agent_environment` sets `HUE_WORLD_EXPIRES_AT` to the world's `expiresAt` (RFC 3339), until
   when the world token is valid, unless the world's `env` names it. A value inherited from the
   parent is replaced like the other `HUE_WORLD_*` variables.

@@ -94,6 +94,14 @@ def evaluation_receiver():
         # The case's pinned input files (manifest entries) and the artifacts' bytes by id.
         input_files=[],
         artifacts={},
+        # An experiment that repeats its cases: its repetitions, each (repetition) slot's latest
+        # execution and completion, the repetitions its case reads named, a server that predates
+        # repetitions (no ``executions`` on items), and one repetition whose completion fails.
+        repetitions=1,
+        slots={},
+        case_reads=[],
+        omit_executions=False,
+        fail_complete_repetition=None,
         lock=Lock(),
     )
     state.versions = [
@@ -141,8 +149,59 @@ def evaluation_receiver():
                 return 200, case["completion"]
         return None
 
+    def repeated(method, path, body):
+        """The main case's executions, one per repetition, when the experiment repeats it."""
+        if state.repetitions == 1:
+            return None
+        if method == "GET" and path.endswith(f"/items/{state.case_id}"):
+            state.case_reads.append(parse_qs(state.query).get("repetition", ["1"])[0])
+            return None
+        if path.endswith(f"/items/{state.case_id}/start"):
+            repetition = body.get("repetition", 1)
+            slot = state.slots.get(repetition)
+            if slot is None:
+                state.starts += 1
+                slot = state.slots[repetition] = {
+                    "execution": {
+                        "id": str(uuid4()),
+                        "state": "started",
+                        "attempt": 1,
+                        "repetition": repetition,
+                        "traceExternalId": body.get("traceExternalId"),
+                    },
+                    "start_body": body,
+                }
+            elif slot["start_body"] != body:
+                return 409, {}
+            return 200, slot["execution"]
+        for slot in state.slots.values():
+            execution = slot["execution"]
+            if f"/experiment-executions/{execution['id']}" not in path:
+                continue
+            if not path.endswith("/complete"):
+                return 200, execution
+            if state.fail_complete_repetition == execution["repetition"]:
+                state.fail_complete_repetition = None
+                return 503, {}
+            slot.setdefault("complete_body", body)
+            if slot["complete_body"] != body:
+                return 409, {}
+            completion = slot.setdefault(
+                "completion",
+                {
+                    "executionId": execution["id"],
+                    "subjectId": str(uuid4()),
+                    "evaluationItemId": str(uuid4()),
+                    "traceSnapshotId": str(uuid4()),
+                },
+            )
+            execution["state"] = body["state"]
+            execution["subjectId"] = completion["subjectId"]
+            return 200, completion
+        return None
+
     def dispatch(method, path, body):
-        handled = extra_case(path, body)
+        handled = extra_case(path, body) or repeated(method, path, body)
         if handled is not None:
             return handled
         registry_version = {
@@ -264,6 +323,7 @@ def evaluation_receiver():
                 "id": state.experiment_id,
                 "datasetVersionId": state.version_id,
                 "caseCount": 1 + len(state.extra_cases),
+                **({"repetitions": state.repetitions} if state.repetitions > 1 else {}),
                 "config": state.config,
                 "configDigest": "c" * 64,
                 "evaluation": {"id": state.run_id, "scorerVersions": state.versions},
@@ -278,7 +338,25 @@ def evaluation_receiver():
         if path.endswith(f"/experiments/{state.experiment_id}/items"):
             return 200, {
                 "items": [
-                    {"id": state.case_id, "execution": state.execution},
+                    {
+                        "id": state.case_id,
+                        "execution": (
+                            state.slots[1]["execution"]
+                            if state.repetitions > 1 and 1 in state.slots
+                            else None
+                            if state.repetitions > 1
+                            else state.execution
+                        ),
+                        **(
+                            {
+                                "executions": [
+                                    state.slots[k]["execution"] for k in sorted(state.slots)
+                                ]
+                            }
+                            if state.repetitions > 1 and not state.omit_executions
+                            else {}
+                        ),
+                    },
                     *(
                         {"id": case_id, "execution": case.get("execution")}
                         for case_id, case in state.extra_cases.items()
@@ -2137,3 +2215,123 @@ def test_a_pinned_file_that_does_not_match_its_manifest_never_starts_the_case(
         arguments["hue"].shutdown()
     assert raised.value.code == "case_file_mismatch"
     assert receiver.starts == 0 and called == []
+
+
+def _omit():
+    return TraceEvidence("omit", "Repetition tests read no trace receipts")
+
+
+def test_repeated_experiment_runs_each_repetition_once_in_one_run(evaluation_receiver, tmp_path):
+    receiver, seen = evaluation_receiver, []
+    receiver.repetitions = 3
+
+    def target(_inputs, context):
+        seen.append((context.repetition, context.repetitions))
+
+    arguments = options(receiver, tmp_path, target, evidence=_omit())
+    try:
+        report = run_experiment(**arguments)
+        assert sorted(seen) == [(1, 3), (2, 3), (3, 3)]
+        assert receiver.starts == 3
+        # Repetition 1 starts without the field, like a run without repetitions.
+        assert sorted(
+            slot["start_body"].get("repetition", 0) for slot in receiver.slots.values()
+        ) == [0, 2, 3]
+        assert sorted(receiver.case_reads) == ["1", "2", "3"]
+        assert sorted((row.case_id, row.repetition) for row in report.executions) == [
+            (receiver.case_id, 1),
+            (receiver.case_id, 2),
+            (receiver.case_id, 3),
+        ]
+        assert {row.execution_id for row in report.executions} == {
+            slot["execution"]["id"] for slot in receiver.slots.values()
+        }
+        assert len(report.subject_ids) == 3 and len(report.result_ids) == 3
+        # Repetition 1 keeps the checkpoint name a run without repetitions uses.
+        names = {path.name for path in (tmp_path / "checkpoints").rglob("case-*.json")}
+        assert {
+            f"case-{receiver.case_id}.json",
+            f"case-{receiver.case_id}-r2.json",
+            f"case-{receiver.case_id}-r3.json",
+        } <= names
+        # A second run finds every repetition complete and runs no target again.
+        again = run_experiment(**arguments)
+        assert len(seen) == 3 and receiver.starts == 3
+        assert sorted(row.repetition for row in again.executions) == [1, 2, 3]
+    finally:
+        arguments["hue"].shutdown()
+
+
+def test_repeated_experiment_resumes_only_the_unfinished_repetition(evaluation_receiver, tmp_path):
+    receiver, calls = evaluation_receiver, []
+    receiver.repetitions = 2
+    receiver.fail_complete_repetition = 2
+    arguments = options(
+        receiver,
+        tmp_path,
+        lambda _inputs, context: calls.append(context.repetition),
+        evidence=_omit(),
+    )
+    arguments["client"] = EvaluationClient(receiver.url, "synthetic-key", max_attempts=1)
+    try:
+        with pytest.raises(HueApiError) as failure:
+            run_experiment(**arguments)
+        assert failure.value.status == 503
+        report = run_experiment(**arguments)
+        # Repetition 2's saved outcome completes on resume: no target runs twice.
+        assert sorted(calls) == [1, 2] and receiver.starts == 2
+        assert sorted(row.repetition for row in report.executions) == [1, 2]
+    finally:
+        arguments["hue"].shutdown()
+
+
+def test_repeated_experiment_is_refused_by_a_server_without_repetitions(
+    evaluation_receiver, tmp_path
+):
+    receiver, calls = evaluation_receiver, []
+    receiver.repetitions = 2
+    receiver.omit_executions = True
+    arguments = options(
+        receiver, tmp_path, lambda _inputs, _context: calls.append(1), evidence=_omit()
+    )
+    try:
+        with pytest.raises(ValueError, match="does not report each repetition"):
+            run_experiment(**arguments)
+        assert calls == [] and receiver.starts == 0
+    finally:
+        arguments["hue"].shutdown()
+
+
+def test_client_sends_repetition_fields_only_above_one(evaluation_receiver):
+    receiver = evaluation_receiver
+    client = EvaluationClient(receiver.url, "synthetic-key")
+
+    def last_body():
+        return json.loads(receiver.requests[-1][2])
+
+    common = dict(
+        name="Repeated",
+        dataset_version_id=receiver.version_id,
+        scorer_version_ids=[receiver.scorer_id],
+        config={},
+    )
+    client.create_experiment(idempotency_key="once", **common)
+    assert "repetitions" not in last_body()
+    client.create_experiment(idempotency_key="one", repetitions=1, **common)
+    assert "repetitions" not in last_body()
+    client.create_experiment(idempotency_key="five", repetitions=5, **common)
+    assert last_body()["repetitions"] == 5
+    for bad in (0, 11, True, 2.0):
+        with pytest.raises(ValueError, match="repetitions must be an integer from 1 to 10"):
+            client.create_experiment(idempotency_key="bad", repetitions=bad, **common)
+    receiver.repetitions = 2
+    client.start_execution(receiver.experiment_id, receiver.case_id, idempotency_key="r1")
+    assert "repetition" not in last_body()
+    client.start_execution(
+        receiver.experiment_id, receiver.case_id, idempotency_key="r2", repetition=2
+    )
+    assert last_body()["repetition"] == 2
+    client.get_experiment_case(receiver.experiment_id, receiver.case_id, repetition=2)
+    assert receiver.query == "repetition=2"
+    client.get_experiment_case(receiver.experiment_id, receiver.case_id)
+    assert receiver.query == ""
