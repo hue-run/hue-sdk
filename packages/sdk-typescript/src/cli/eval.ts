@@ -201,10 +201,9 @@ Output and limits:
   --check                         One-shot: check the key, selection and agent, print what the
                                   run would do and exit without creating a run or a world
   --checkpoint-dir <path>         Private checkpoint directory (default: .hue/eval/<agent-key>)
-  --on-interrupt <resume|cancel>  One-shot: on Ctrl+C or SIGTERM, leave the run open for the
-                                  same command to resume (the default), or cancel its
-                                  unfinished cases and finish it (the default when CI is set
-                                  to anything but 0 or false)
+  --on-interrupt <cancel|resume>  One-shot: on Ctrl+C or SIGTERM, cancel the run's unfinished
+                                  cases and finish it (the default), or leave it open for the
+                                  same command to resume in this directory
   --concurrency <n>               Cases in flight, positive integer (default: 20); each
                                   repetition of a case counts as one
   --repeat <n>                    One-shot: run each case n times in one run, 1 to 10
@@ -237,15 +236,18 @@ function traceNotAcceptedPolicy(value: string | undefined): "fail_case" | "pendi
   if (value === "pending") return "pending";
   throw new UsageError("--trace-not-accepted must be fail_case or pending");
 }
-/** `--on-interrupt`: an interrupted one-shot run stays open for the same command to resume it, or
- * has its unfinished cases cancelled and is finished. Where `CI` is set (GitHub Actions, GitLab
- * and most CI services set it) nothing runs the command again, so cancel is the default there. */
+/** `--on-interrupt`: an interrupted one-shot run has its unfinished cases cancelled and is
+ * finished, so it ends with the outcomes it has, by default; `resume` is the explicit opt-in that
+ * keeps it open for the same command to resume in the same directory. */
 function interruptPolicy(value: string | undefined): "resume" | "cancel" {
   if (value === "resume" || value === "cancel") return value;
   if (value !== undefined) throw new UsageError("--on-interrupt must be resume or cancel");
-  const ci = process.env.CI?.trim().toLowerCase();
-  return ci && ci !== "0" && ci !== "false" ? "cancel" : "resume";
+  return "cancel";
 }
+/** What an interrupt that leaves a one-shot run open prints: under `resume`, or when a close was
+ * refused or not answered in time. The command itself is never echoed: it can hold secrets. */
+const OPEN_RUN_MESSAGE =
+  "Interrupted. The run stays open; run the same command again in this directory to resume it.\n";
 /** The `--turns` mode: who drives a conversation case's scripted messages. */
 function turnsMode(value: string | undefined): TurnsMode {
   if (value === undefined) return "hue";
@@ -3176,10 +3178,14 @@ export async function runEvalCommand(argv: string[]): Promise<number> {
   const secrets: string[] = [];
   const controller = new AbortController();
   let firstInterrupt = 0;
-  /** With `--on-interrupt cancel`, closes the one-shot run the first interrupt stops. */
+  /** Under `--on-interrupt cancel`, the default, closes the one-shot run the first interrupt stops. */
   let closer: RunCloser | undefined;
   let forcedAt: number | undefined;
   let reported = false;
+  let onInterrupt: "resume" | "cancel" | undefined;
+  let hue: HueClient | undefined;
+  let json = false;
+  let worker = false;
   // The first interrupt stops the agents within their grace; a repeated one kills their process
   // groups at once and exits, so no agent is left running with its world token. `npm run` and
   // `npx` forward the terminal's SIGINT a moment after the terminal delivers it, so a repeat
@@ -3187,7 +3193,11 @@ export async function runEvalCommand(argv: string[]): Promise<number> {
   const interrupt = () => {
     if (!controller.signal.aborted) {
       firstInterrupt = performance.now();
-      if (runningCommands.size)
+      if (closer?.closes)
+        process.stderr.write(
+          "Cancelling unfinished cases and closing the run; press Ctrl+C again to force.\n",
+        );
+      else if (runningCommands.size)
         process.stderr.write("Stopping the agent; press Ctrl+C again to force.\n");
       controller.abort(new Error("Interrupted"));
       closer?.interrupt();
@@ -3204,7 +3214,9 @@ export async function runEvalCommand(argv: string[]): Promise<number> {
     // A close underway gets at most two seconds more; the agents are already stopped.
     const closing = closer?.force();
     if (!closing) {
-      process.stderr.write("Interrupted.\n");
+      process.stderr.write(
+        !reported && !worker && onInterrupt === "resume" ? OPEN_RUN_MESSAGE : "Interrupted.\n",
+      );
       process.exit(130);
     }
     void closing.then((closed) => {
@@ -3214,9 +3226,6 @@ export async function runEvalCommand(argv: string[]): Promise<number> {
   };
   process.on("SIGINT", interrupt);
   process.on("SIGTERM", interrupt);
-  let hue: HueClient | undefined;
-  let json = false;
-  let worker = false;
   try {
     const { values, positionals } = parse(argv);
     worker = values.worker;
@@ -3236,7 +3245,7 @@ export async function runEvalCommand(argv: string[]): Promise<number> {
         "--repeat applies to one-shot runs; Hue sets a launched run's repetitions",
       );
     repeatOptions(values);
-    const onInterrupt = interruptPolicy(values["on-interrupt"]);
+    onInterrupt = interruptPolicy(values["on-interrupt"]);
     const turns = turnsMode(values.turns);
     json = values.json;
     const output: Output = {
@@ -3357,11 +3366,15 @@ export async function runEvalCommand(argv: string[]): Promise<number> {
       const closed = await closer?.closing;
       reported = true;
       process.stderr.write(
+        // No run is left open when none was created yet or the runner finished it (an interrupt
+        // while waiting for Hue's checks); without a closer (`resume`) that is not known.
         worker
           ? "Interrupted.\n"
           : closed
             ? closedMessage(closed)
-            : "Interrupted. The run stays open; run the same command again to resume it.\n",
+            : !closer || closer.open
+              ? OPEN_RUN_MESSAGE
+              : "Interrupted.\n",
       );
       return 130;
     }

@@ -10,6 +10,18 @@ refuses to publish a version without a matching entry below.
 
 ### [0.31.0] - 2026-12-02
 
+#### Breaking
+
+- An interrupted one-shot `hue eval` (Ctrl+C or `SIGTERM`) now cancels its unfinished cases and
+  finishes the run by default, in CI and elsewhere alike: `--on-interrupt cancel` is the default,
+  not only where `CI` is set. The first interrupt stops new cases from starting and prints
+  `Cancelling unfinished cases and closing the run; press Ctrl+C again to force.` Cases that
+  already answered save their outcomes, each case still started is completed as cancelled (its
+  world sealed first), each case that never started gets a cancelled attempt, and the run
+  finishes with `Interrupted. Cancelled N unfinished cases and closed the run: <run URL>` and exit
+  code 130. A second interrupt still forces the exit. Migration: pass `--on-interrupt resume` to
+  keep an interrupted run open for the same command to resume in the same directory.
+
 #### Added
 
 - `hue world create --describe` lets Hue choose the apps when you omit `--apps`.
@@ -27,6 +39,15 @@ refuses to publish a version without a matching entry below.
 - **Wire** An experiment that repeats its cases is created with `repetitions`. Each start after
   the first repetition sends `repetition`, each case read `?repetition=<k>`, and each case span
   carries `hue.case.repetition`. A run without repetitions sends what it sent before.
+
+#### Changed
+
+- An interrupt that leaves a one-shot run open (under `--on-interrupt resume`, or when Hue refuses
+  or does not answer the close in time) prints
+  `Interrupted. The run stays open; run the same command again in this directory to resume it.`
+  A second Ctrl+C under `resume` prints the same line instead of `Interrupted.` An interrupt after
+  the run finished, while the CLI waits for Hue's checks, prints only `Interrupted.` The command
+  itself is never echoed.
 
 ### [0.30.2] - 2026-11-13
 

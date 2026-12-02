@@ -37,8 +37,8 @@ export function closedMessage({ url, cancelled }: ClosedRun): string {
 }
 
 /**
- * `--on-interrupt cancel`: closes an interrupted one-shot run instead of leaving it open for the
- * same command to resume. It starts at the first interrupt, while the agents stop, and waits up
+ * `--on-interrupt cancel`, the default: closes an interrupted one-shot run instead of leaving it
+ * open for the same command to resume. It starts at the first interrupt, while the agents stop, and waits up
  * to two seconds for the runner to save what it holds. It then cancels every case whose latest
  * attempt is still started (sealing its world first if still open) and every case that
  * never started, waits for the outcomes of agents that answered, and finishes the run. Every
@@ -62,6 +62,17 @@ export class RunCloser {
 
   constructor(connection: { apiKey: string; baseUrl: string }) {
     this.#connection = connection;
+  }
+
+  /** Whether an interrupt now closes the run: it exists and the runner has not returned. */
+  get closes(): boolean {
+    return this.#run !== undefined && !this.#settled;
+  }
+
+  /** Whether a run exists that the runner has not finished itself: one an interrupt leaves open
+   * unless a close finishes it. */
+  get open(): boolean {
+    return this.#run !== undefined && !this.#finished;
   }
 
   /** The close underway, once begun; it never rejects. */
