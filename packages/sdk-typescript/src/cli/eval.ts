@@ -174,7 +174,8 @@ Modes:
                                   Commands support cases with or without a world; adapter files
                                   opt into direct cases with --capability direct:v1
   --max-runs <n>                  Stop the worker after n completed runs
-  --agent-key <key>               Agent key (default: slug of the adapter filename)
+  --agent-key <key>               Agent key (default: slug of the adapter filename or of the
+                                  command's script)
   --agent-name <name>             Agent display name (default: the key)
   --revision <id>                 Agent revision (default: AGENT_REVISION, git HEAD or "dev")
   --capability <value>            Extra capability to register (repeatable), for example
@@ -380,15 +381,97 @@ const INTERPRETERS = new Set([
   "env",
 ]);
 
-/** Agent key from the adapter filename, or the first script-like token of a command. An
+/** Where the shell construct opening at `i` ends (one past its close), or the command's end when
+ * it is left open: '…', $'…' and "…" quotes, backtick, $(…) and ${…} expansions, nested as the
+ * shell nests them, and backslash escapes. */
+function constructEnd(command: string, i: number, depth = 0): number {
+  const n = command.length;
+  // Nesting this deep is not a command anyone types: treat the rest as one open construct.
+  if (depth > 64) return n;
+  const until = (from: number, close: string, nested: boolean): number => {
+    let open = 1;
+    for (let j = from; j < n; j++) {
+      const c = command[j]!;
+      if (c === "\\") j++;
+      else if (c === close && --open === 0) return j + 1;
+      else if (nested && c === command[i + 1] && close !== c) open++;
+      else if (nested && (c === "'" || c === '"' || c === "`" || c === "$"))
+        j = constructEnd(command, j, depth + 1) - 1;
+    }
+    return n;
+  };
+  const c = command[i];
+  if (c === "\\") return Math.min(i + 2, n);
+  if (c === "'") {
+    const close = command.indexOf("'", i + 1);
+    return close < 0 ? n : close + 1;
+  }
+  if (c === "`") return until(i + 1, "`", false);
+  if (c === '"') {
+    for (let j = i + 1; j < n; j++) {
+      const d = command[j]!;
+      if (d === "\\") j++;
+      else if (d === '"') return j + 1;
+      else if (d === "`" || (d === "$" && "({".includes(command[j + 1] ?? "")))
+        j = constructEnd(command, j, depth + 1) - 1;
+    }
+    return n;
+  }
+  if (c === "$" && command[i + 1] === "'") return until(i + 2, "'", false);
+  if (c === "$" && command[i + 1] === "(") return until(i + 2, ")", true);
+  if (c === "$" && command[i + 1] === "{") return until(i + 2, "}", true);
+  return i + 1;
+}
+
+/** The command with each environment assignment blanked out: a shell word, read with its quotes
+ * and expansions, its line continuations joined and split at whitespace or an operator
+ * (`; & | ( ) < >`), whose unquoted text holds `NAME=` or `NAME+=` where a command could start, or
+ * any argument with `=` that `env` takes. That covers a prefix assignment and one in a `sh -c`
+ * string. Its value is often a secret, and no
+ * part of it may reach the agent key, the run name or the checkpoint path. A command without one is
+ * returned as it is, so its key never changes. */
+function withoutAssignments(command: string): string {
+  // The shell deletes a line continuation, joining its lines: a value may run across one.
+  const text = command.replace(/\\\r?\n/g, "");
+  const separator = /[\s;&|()<>]/;
+  const kept: string[] = [];
+  let from = 0;
+  let envArguments = false;
+  for (let i = 0; i < text.length; ) {
+    if (separator.test(text[i]!)) {
+      i++;
+      continue;
+    }
+    const start = i;
+    while (i < text.length && !separator.test(text[i]!)) i = constructEnd(text, i);
+    const unquoted = text.slice(start, i).replace(/["'\\]/g, "");
+    if (
+      // Anywhere a command can start inside a quoted `sh -c` string, too: `sh -c 'true;K=v …'`.
+      /(?:^|[\s(){};&|!])\$?[A-Za-z_][A-Za-z0-9_]*\+?=/.test(unquoted) ||
+      // `env` takes every argument with `=` in it, up to the command, as an assignment.
+      (envArguments && !unquoted.startsWith("-") && unquoted.includes("="))
+    ) {
+      kept.push(text.slice(from, start), " ".repeat(i - start));
+      from = i;
+    } else
+      envArguments =
+        /^env(?:\.exe)?$/i.test(unquoted.split(/[\\/]/).pop() ?? "") ||
+        (envArguments && unquoted.startsWith("-"));
+  }
+  return from ? kept.join("") + text.slice(from) : command;
+}
+
+/** Agent key from the adapter filename, or the first script-like word of a command. An
  * interpreter is skipped with a Windows executable suffix too (`node.exe`, and `bun.exe`, as npm
- * installs Bun on every platform). */
+ * installs Bun on every platform), and so is an environment assignment (`NAME=value`). */
 export function derivedAgentKey(
   adapterFile: string | undefined,
   command: string | undefined,
 ): string {
   if (adapterFile) return slug(basename(adapterFile, extname(adapterFile)));
-  const tokens = (command ?? "").trim().split(/\s+/);
+  const tokens = withoutAssignments(command ?? "")
+    .trim()
+    .split(/\s+/);
   const names = tokens.map((token) => token.split(/[\\/]/).pop() ?? "");
   const interpreter = (name: string) =>
     INTERPRETERS.has(name.toLowerCase().replace(/\.(?:exe|cmd|bat)$/, ""));

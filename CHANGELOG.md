@@ -49,6 +49,14 @@ refuses to publish a version without a matching entry below.
   answered the close, instead of `Interrupted.` An interrupt before the run exists, or after the
   runner finished it, never claims a run stays open. The command itself is never echoed.
 
+#### Fixed
+
+- `hue eval --command` derives the agent key from the command, not its environment prefix: a word
+  shaped `NAME=value` or `NAME+=value` (quoted or not, across a line continuation, after an
+  operator, inside a `sh -c` string, or any argument with `=` that `env` takes) is skipped like an interpreter, so the key, the default run
+  name and the checkpoint directory come from the script (`OPENAI_API_KEY=… node agent.js` gives
+  `agent`). A command without such a word before its script keeps its key and checkpoint directory.
+
 ### [0.30.2] - 2026-11-13
 
 #### Added
