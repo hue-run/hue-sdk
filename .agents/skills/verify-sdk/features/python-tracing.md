@@ -38,7 +38,8 @@ An application opens `Hue(base_url, api_key, ...)`, records spans, model calls a
   applies URL and present URI-alias redactors in both content modes, removes `url.query` and
   sanitizes aliases and method-only span names only in Hue's export copy. URL-valued `resource.name`
   metadata on spans and their resources is filtered independently, including non-HTTP parents,
-  live announcements and log resources, while ordinary labels remain unchanged.
+  live announcements and log resources, while ordinary labels remain unchanged. URI fields on span
+  events, span links and log records are sanitized the same way in both content modes.
 - `py-http-fork` keeps ordinary HTTP working after `os.fork()`, detaches inherited capture and
   permits a fresh Hue client in the child, including inherited requests and aiohttp responses.
 - `py-ack` returns `force_flush()` and receipt results that match the receiver.

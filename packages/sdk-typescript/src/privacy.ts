@@ -10,7 +10,7 @@ import { truncateUtf8 } from "./safety.js";
 import type { OffloadCollector } from "./blobs.js";
 import type { DigestedMessage } from "./snapshot.js";
 import type { ObservedHttpIdentity } from "./http-capture.js";
-import { scrubHttpSpanName, scrubHttpUrl } from "./http-url.js";
+import { scrubHttpSpanName, scrubHttpUrl, scrubUriAttributes } from "./http-url.js";
 
 export { truncateUtf8 };
 
@@ -681,7 +681,7 @@ export function redactSpan(
     .map((event) => ({
       ...event,
       attributes: attributes(
-        event.attributes ?? {},
+        scrubUriAttributes(event.attributes ?? {}),
         options,
         `events.${event.name}`,
         budget,
@@ -690,7 +690,13 @@ export function redactSpan(
     }));
   const links = span.links.map((link) => ({
     ...link,
-    attributes: attributes(link.attributes ?? {}, options, "links.attributes", budget, "link:"),
+    attributes: attributes(
+      scrubUriAttributes(link.attributes ?? {}),
+      options,
+      "links.attributes",
+      budget,
+      "link:",
+    ),
   }));
   const resource = redactResource(span.resource, options, cache, budget);
   // Last, so every cut of the record, its events', links' and resource's included, is listed.
@@ -801,7 +807,7 @@ export function redactLog(
     }
   }
   const redactedAttributes = attributes(
-    log.attributes,
+    scrubUriAttributes(log.attributes),
     options,
     "attributes",
     budget,

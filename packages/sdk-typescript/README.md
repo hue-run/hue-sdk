@@ -874,7 +874,10 @@ environment variables for these options.
 Subject to the provider's attribute limits, a captured span records `http.request.method`,
 `url.full`, `url.scheme`, `server.address`,
 `server.port`, and the observed `http.response.status_code`. `url.full` excludes userinfo,
-query parameters and fragments. With HTTP content capture, `input.value` holds query arguments
+query parameters and fragments. On span events, span links and log records, in both content modes,
+Hue's export copy drops `url.query`, removes userinfo, queries, fragments and recognized credential
+path segments from `url.full` and `http.url`, reduces `http.target` and `url.path` to the sanitized
+pathname, and omits any of these values that is not a valid HTTP URL or path. With HTTP content capture, `input.value` holds query arguments
 as strings, with repeated keys as arrays, merged with a JSON object or form body. Other body
 values go under `body`. A bare GET records `{}`. For a complete text response, `output.value`
 holds the response body, parsing JSON and form fields. An empty successful response records `null`,
