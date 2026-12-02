@@ -8,6 +8,16 @@ refuses to publish a version without a matching entry below.
 
 ## @hue-run/sdk (TypeScript)
 
+### Unreleased
+
+#### Fixed
+
+- **Wire** Span event, span link and log record attributes (and scope and resource attributes)
+  no longer export `url.query`, credentials, query strings or fragments in `url.full`,
+  `http.url`, `http.target` or `url.path`, in either content mode. They are scrubbed as a
+  client span's own URL fields already were. Such a field that is not an HTTP URL or path is
+  omitted.
+
 ### [0.31.0] - 2026-12-02
 
 #### Breaking
