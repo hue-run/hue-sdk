@@ -94,9 +94,17 @@ function hueStandIn(
     cancelFault?: "hang" | "fail";
     /** Answer a legacy world's MCP capability this many milliseconds late. */
     slowCapabilityMs?: number;
+    /** Repetitions whose completion the outcome evaluator fails. */
+    failRepetitions?: number[];
+    /** Refuse a run with `repetitions`, as a deployment that predates them does (HTTP 400). */
+    refuseRepetitions?: boolean;
   } = {},
 ) {
-  const state = { verdict: options.verdict ?? "pass", deferredPolls: options.deferredPolls ?? 0 };
+  const state = {
+    verdict: options.verdict ?? "pass",
+    deferredPolls: options.deferredPolls ?? 0,
+    failRepetitions: options.failRepetitions ?? [],
+  };
   const projectId = options.projectId ?? randomUUID();
   const environmentId = randomUUID();
   const environmentVersionId = options.answerOnlyScenario ? null : randomUUID();
@@ -215,6 +223,8 @@ function hueStandIn(
     judgeJobs: [] as { runId: string; body: Record<string, unknown> }[],
     /** The `caseId` selection of each version run read. */
     runReads: [] as string[][],
+    /** The query of each run case read. */
+    itemReads: [] as string[],
   };
   const queue: { runId: string; experimentId: string; state: string; workerId?: string }[] = [];
   const agentId = randomUUID();
@@ -236,6 +246,7 @@ function hueStandIn(
         scores: { scored: 0, error: 0, skipped: 0, pending: 1 },
       },
       caseCount: 1,
+      repetitions: Number(body.repetitions ?? 1),
       finishedAt: null,
       execution: { unstarted: 1, started: 0, uncertain: 0, succeeded: 0, error: 0, cancelled: 0 },
     } satisfies Experiment;
@@ -538,6 +549,8 @@ function hueStandIn(
       }
       if (path === "/experiments") {
         calls.experiments.push(body);
+        if (options.refuseRepetitions && body.repetitions !== undefined)
+          return Response.json({ error: "Invalid request" }, { status: 400 });
         if (body.datasetVersionId !== version.id) return new Response(null, { status: 404 });
         if (!version.frozenAt) return new Response(null, { status: 409 });
         const experiment = createExperiment(body);
@@ -548,28 +561,41 @@ function hueStandIn(
       if (experimentMatch) {
         const experiment = experiments.get(experimentMatch[1]!);
         if (!experiment) return new Response(null, { status: 404 });
-        const latest = () =>
+        // Each repetition of the case keeps its own attempts, as in Hue.
+        const latest = (repetition = 1) =>
           [...executions.values()]
             .filter(
               (execution) =>
-                execution.experimentId === experiment.id && execution.caseId === frozenCase.id,
+                execution.experimentId === experiment.id &&
+                execution.caseId === frozenCase.id &&
+                (execution.repetition ?? 1) === repetition,
             )
             .at(-1);
+        const slots = Array.from({ length: experiment.repetitions ?? 1 }, (_, index) => index + 1);
         if (experimentMatch[4]) {
           // As Hue does: a run finishes once every case's latest attempt has ended.
-          if (!["succeeded", "error", "cancelled"].includes(latest()?.state ?? ""))
+          if (
+            slots.some(
+              (repetition) =>
+                !["succeeded", "error", "cancelled"].includes(latest(repetition)?.state ?? ""),
+            )
+          )
             return new Response(null, { status: 409 });
           experiment.finishedAt = new Date().toISOString();
           return Response.json({ id: experiment.id, finishedAt: experiment.finishedAt });
         }
         if (experimentMatch[3]) {
           calls.starts.push(body);
-          const prior = latest();
+          const repetition = Number(body.repetition ?? 1);
+          if (repetition > (experiment.repetitions ?? 1))
+            return new Response(null, { status: 422 });
+          const prior = latest(repetition);
           if (prior && body.previousExecutionId !== prior.id) return Response.json(prior);
           if (prior) prior.state = "uncertain";
           const execution = {
             id: randomUUID(),
             attempt: (prior?.attempt ?? 0) + 1,
+            repetition,
             state: "started" as const,
             traceExternalId:
               body.traceExternalId === undefined ? null : String(body.traceExternalId),
@@ -581,6 +607,7 @@ function hueStandIn(
         }
         if (experimentMatch[2]) {
           if (experimentMatch[2] !== frozenCase.id) return new Response(null, { status: 404 });
+          calls.itemReads.push(url.search);
           return Response.json(frozenCase);
         }
         if (path.endsWith("/items")) {
@@ -594,10 +621,8 @@ function hueStandIn(
                 id: frozenCase.id,
                 externalKey: frozenCase.externalKey,
                 hasExpected: true,
-                execution:
-                  [...executions.values()]
-                    .filter((execution) => execution.experimentId === experiment.id)
-                    .at(-1) ?? null,
+                execution: latest() ?? null,
+                executions: slots.flatMap((repetition) => latest(repetition) ?? []),
               },
             ],
             nextCursor: null,
@@ -814,7 +839,9 @@ function hueStandIn(
         // Hue grades world_outcome pins after the seal; the CLI must wait for them.
         const verdict = state.verdict;
         const failed =
-          verdict === "fail" || (!options.ignoreExecutionState && body.state !== "succeeded");
+          verdict === "fail" ||
+          state.failRepetitions.includes(execution.repetition ?? 1) ||
+          (!options.ignoreExecutionState && body.state !== "succeeded");
         if (verdict !== "none" && !options.ciBuiltin)
           results.get(experiment.evaluation.id)!.push({
             id: randomUUID(),
@@ -3633,6 +3660,378 @@ describe("hue eval", () => {
         expect(result.stdout).toContain("Waiting for Hue checks...");
         expect(result.stdout).not.toContain("PASS");
         expect(result.stdout).not.toContain('"totals"');
+      } finally {
+        f.stop();
+        await rm(cwd, { recursive: true, force: true });
+      }
+    },
+    SPAWN_TIMEOUT,
+  );
+});
+
+/** Answers every run but the second, which hangs, recording its pid, until it is stopped. */
+const secondHangsSource = `import { existsSync, readFileSync, writeFileSync } from "node:fs";
+const counter = process.env.HUE_TEST_COUNTER;
+const runs = (existsSync(counter) ? Number(readFileSync(counter, "utf8")) : 0) + 1;
+writeFileSync(counter, String(runs));
+if (runs === 2) {
+  writeFileSync(process.env.HUE_TEST_SURVIVOR, String(process.pid));
+  setInterval(() => {}, 1_000);
+} else {
+  for await (const _ of process.stdin);
+  process.stdout.write(JSON.stringify({ answer: "saved" }));
+}
+`;
+
+describe("hue eval --repeat", () => {
+  // A direct case's command runs in its private case directory, so the path is absolute.
+  const runArgs = (f: ReturnType<typeof hueStandIn>, cwd: string, ...extra: string[]) => [
+    "--case",
+    f.scenario.id,
+    "--command",
+    `${process.execPath} ${join(cwd, "agent-command.mjs")}`,
+    "--origin",
+    f.baseUrl,
+    "--wait",
+    "0",
+    "--checkpoint-dir",
+    join(cwd, "checkpoints"),
+    ...extra,
+  ];
+  test(
+    "runs each case n times in one run and fails a case that passed 4 of 5 unless --min-pass-rate allows it",
+    async () => {
+      const f = hueStandIn({ failRepetitions: [3] });
+      const cwd = await workspace();
+      try {
+        const strict = await hue(runArgs(f, cwd, "--repeat", "5", "--json"), { cwd });
+        expect(strict.status).toBe(1);
+        // One run of five repetitions: five starts, the first without a repetition, five worlds.
+        expect(f.calls.experiments).toHaveLength(1);
+        expect(f.calls.experiments[0]).toMatchObject({ repetitions: 5 });
+        expect(f.calls.starts.map((start) => start.repetition ?? 1).sort()).toEqual([
+          1, 2, 3, 4, 5,
+        ]);
+        expect(f.calls.starts.find((start) => !("repetition" in start))).toBeDefined();
+        expect(f.calls.worldCreates).toHaveLength(5);
+        expect(f.calls.itemReads.sort()).toEqual([
+          "",
+          "?repetition=2",
+          "?repetition=3",
+          "?repetition=4",
+          "?repetition=5",
+        ]);
+        const document = JSON.parse(strict.stdout) as {
+          repetitions: number;
+          minPassRate: number;
+          cases: {
+            externalKey: string;
+            passed: boolean;
+            repetitions: Record<string, unknown>;
+            executions: { repetition: number; state: string; reply: unknown }[];
+          }[];
+          totals: Record<string, unknown>;
+        };
+        expect(document.repetitions).toBe(5);
+        expect(document.minPassRate).toBe(1);
+        expect(document.cases).toHaveLength(1);
+        expect(document.cases[0]).toMatchObject({
+          externalKey: "refund",
+          passed: false,
+          repetitions: {
+            passes: 4,
+            scored: 5,
+            total: 5,
+            passRate: 0.8,
+            states: ["passed", "passed", "failed", "passed", "passed"],
+          },
+        });
+        expect(document.cases[0]!.executions.map((row) => [row.repetition, row.state])).toEqual([
+          [1, "passed"],
+          [2, "passed"],
+          [3, "failed"],
+          [4, "passed"],
+          [5, "passed"],
+        ]);
+        expect(document.cases[0]!.executions[0]!.reply).toMatchObject({ answer: "saved" });
+        expect(document.totals).toEqual({
+          cases: 1,
+          passed: 0,
+          passedEveryRepetition: 0,
+          executions: 5,
+          passes: 4,
+          scored: 5,
+          passRate: 0.8,
+        });
+
+        const lenient = await hue(runArgs(f, cwd, "--repeat", "5", "--min-pass-rate", "0.8"), {
+          cwd,
+        });
+        expect(lenient.stderr).toBe("");
+        expect(lenient.status).toBe(0);
+        expect(f.calls.experiments).toHaveLength(2);
+        const table = lenient.stdout.split("\n");
+        expect(table).toContain("Case    Passed  Rate  Result");
+        expect(table).toContain("refund  4/5     80%   PASSED");
+        expect(table).toContain("  refund #3: No refund was recorded in the world journal.");
+        expect(table).toContain(
+          "Pass rate 80% (4/5) · 0 of 1 case passed every repetition · 1 of 1 reached the minimum pass rate 0.8",
+        );
+        expect(lenient.stdout).toContain("[refund #5] world created");
+      } finally {
+        f.stop();
+        await rm(cwd, { recursive: true, force: true });
+      }
+    },
+    SPAWN_TIMEOUT,
+  );
+
+  test(
+    "a run without --repeat sends no repetition and prints the case table as before",
+    async () => {
+      const f = hueStandIn();
+      const cwd = await workspace();
+      try {
+        const result = await hue(runArgs(f, cwd), { cwd });
+        expect(result.status).toBe(0);
+        expect(f.calls.experiments[0]).not.toHaveProperty("repetitions");
+        expect(f.calls.starts[0]).not.toHaveProperty("repetition");
+        expect(f.calls.itemReads).toEqual([""]);
+        expect(result.stdout).toContain("1 of 1 case passed");
+        expect(result.stdout).not.toContain("Pass rate");
+        expect(result.stdout).toContain("[refund] world created");
+        const json = await hue(runArgs(f, cwd, "--json"), { cwd });
+        expect(json.status).toBe(0);
+        const document = JSON.parse(json.stdout) as Record<string, unknown>;
+        expect(Object.keys(document)).toEqual([
+          "experimentId",
+          "runId",
+          "runUrl",
+          "complete",
+          "cases",
+          "totals",
+        ]);
+        expect(Object.keys((document.cases as Record<string, unknown>[])[0]!)).not.toContain(
+          "repetition",
+        );
+      } finally {
+        f.stop();
+        await rm(cwd, { recursive: true, force: true });
+      }
+    },
+    SPAWN_TIMEOUT,
+  );
+
+  test(
+    "an answer-only case repeats through the direct runner, each repetition in its own directory",
+    async () => {
+      const f = hueStandIn({ answerOnlyScenario: true });
+      const cwd = await workspace();
+      try {
+        const result = await hue(runArgs(f, cwd, "--repeat", "2"), { cwd });
+        expect(result.stderr).toBe("");
+        expect(result.status).toBe(0);
+        expect(f.calls.experiments[0]).toMatchObject({ repetitions: 2 });
+        expect(f.calls.starts.map((start) => start.repetition ?? 1).sort()).toEqual([1, 2]);
+        expect(f.calls.worldCreates).toHaveLength(0);
+        expect(result.stdout).toContain("[refund #2] 0 files produced");
+        expect(result.stdout).toContain("refund  2/2     100%  PASSED");
+        const files = await readdir(join(cwd, "checkpoints"), { recursive: true });
+        expect(files.some((name) => /case-[0-9a-f-]{36}-r2$/.test(String(name)))).toBe(true);
+      } finally {
+        f.stop();
+        await rm(cwd, { recursive: true, force: true });
+      }
+    },
+    SPAWN_TIMEOUT,
+  );
+
+  test(
+    "an interrupted repetition resumes without running a finished repetition again or skipping one",
+    async () => {
+      const f = hueStandIn();
+      const cwd = await workspace();
+      await writeFile(join(cwd, "agent-second-hangs.mjs"), secondHangsSource);
+      const survivor = join(cwd, "survivor.txt");
+      const env = { HUE_TEST_SURVIVOR: survivor, HUE_TEST_COUNTER: join(cwd, "runs.txt") };
+      const args = [
+        "--case",
+        f.scenario.id,
+        "--command",
+        `${process.execPath} agent-second-hangs.mjs`,
+        "--origin",
+        f.baseUrl,
+        "--wait",
+        "0",
+        "--repeat",
+        "3",
+        "--concurrency",
+        "1",
+      ];
+      try {
+        const interrupted = await hue(args, {
+          cwd,
+          env,
+          interruptAfter: { file: survivor, times: 1 },
+        });
+        expect(interrupted.status).toBe(130);
+        expect(interrupted.stderr).toContain(
+          "Interrupted. The run stays open; run the same command again to resume it.",
+        );
+        expect(f.calls.completions).toHaveLength(1);
+
+        const resumed = await hue(args, { cwd, env });
+        expect(resumed.status).toBe(0);
+        expect(f.calls.experiments).toHaveLength(1);
+        // Repetition 1 once, repetition 2 twice (the retry replacing the interrupted attempt),
+        // repetition 3 once.
+        expect(
+          f.calls.starts.map((start) => [start.repetition ?? 1, "previousExecutionId" in start]),
+        ).toEqual([
+          [1, false],
+          [2, false],
+          [2, true],
+          [3, false],
+        ]);
+        expect(f.calls.completions).toHaveLength(3);
+        expect(f.calls.completions.every((completion) => completion.state === "succeeded")).toBe(
+          true,
+        );
+        expect(Number(await readFile(env.HUE_TEST_COUNTER, "utf8"))).toBe(4);
+        expect(resumed.stdout).toContain(
+          "Pass rate 100% (3/3) · 1 of 1 case passed every repetition",
+        );
+        expect(
+          f.calls.requests.filter((request) => /^POST \/experiments\/[^/]+\/finish$/.test(request)),
+        ).toHaveLength(1);
+      } finally {
+        f.stop();
+        await rm(cwd, { recursive: true, force: true });
+      }
+    },
+    SPAWN_TIMEOUT * 2,
+  );
+
+  test(
+    "a baseline compares each case's passes over its repetitions",
+    async () => {
+      const f = hueStandIn({ failRepetitions: [2] });
+      const cwd = await workspace();
+      try {
+        const first = await hue(runArgs(f, cwd, "--repeat", "2", "--json"), { cwd });
+        expect(first.status).toBe(1);
+        const baselineId = (JSON.parse(first.stdout) as { experimentId: string }).experimentId;
+        f.state.failRepetitions = [];
+        const second = await hue(runArgs(f, cwd, "--repeat", "2", "--baseline", baselineId), {
+          cwd,
+        });
+        expect(second.status).toBe(0);
+        expect(second.stdout).toContain(
+          `Baseline ${baselineId}: 1 improved, 0 regressed, 0 unchanged`,
+        );
+        expect(second.stdout).toContain("  refund: 1/2 -> 2/2 (improved)");
+        // A run without repetitions counts as 1/1 or 0/1 against a repeated baseline.
+        f.state.failRepetitions = [1];
+        const single = await hue(runArgs(f, cwd, "--baseline", baselineId), { cwd });
+        expect(single.status).toBe(1);
+        expect(single.stdout).toContain("  refund: 1/2 -> 0/1 (regressed)");
+      } finally {
+        f.stop();
+        await rm(cwd, { recursive: true, force: true });
+      }
+    },
+    SPAWN_TIMEOUT,
+  );
+
+  test("--check shows the repetitions and creates nothing", async () => {
+    const f = hueStandIn();
+    const cwd = await workspace();
+    try {
+      const text = await hue(runArgs(f, cwd, "--repeat", "3", "--check"), { cwd });
+      expect(text.status).toBe(0);
+      expect(text.stdout).toContain(
+        "Repetitions: 3; 1 case × 3 = 3 executions, each world case in a fresh world every time",
+      );
+      const json = await hue(runArgs(f, cwd, "--repeat", "3", "--check", "--json"), { cwd });
+      expect(json.status).toBe(0);
+      expect(JSON.parse(json.stdout).check).toMatchObject({ repetitions: 3, executions: 3 });
+      const single = await hue(runArgs(f, cwd, "--check", "--json"), { cwd });
+      expect(JSON.parse(single.stdout).check).not.toHaveProperty("repetitions");
+      expect(f.calls.experiments).toHaveLength(0);
+    } finally {
+      f.stop();
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test("usage errors: --worker, a bound out of range, --min-pass-rate alone and --ci", async () => {
+    const f = hueStandIn();
+    const cwd = await workspace();
+    try {
+      const cases: [string[], string][] = [
+        [
+          ["--worker", "--command", "true", "--repeat", "2"],
+          "--repeat applies to one-shot runs; Hue sets a launched run's repetitions",
+        ],
+        [runArgs(f, cwd, "--repeat", "11"), "--repeat must be an integer between 1 and 10"],
+        [runArgs(f, cwd, "--repeat", "0"), "--repeat must be an integer between 1 and 10"],
+        [
+          runArgs(f, cwd, "--min-pass-rate", "0.5"),
+          "--min-pass-rate applies to --repeat 2 or more",
+        ],
+        [
+          runArgs(f, cwd, "--repeat", "2", "--min-pass-rate", "1.5"),
+          "--min-pass-rate must be a number from 0 to 1",
+        ],
+      ];
+      for (const [args, message] of cases) {
+        const result = await hue(args, { cwd });
+        expect(result.status).toBe(2);
+        expect(result.stderr).toContain(message);
+      }
+      const ci = await hue(["--ci", "--repeat", "2", "--json"], { cwd });
+      expect(ci.status).not.toBe(0);
+      expect(ci.stdout + ci.stderr).toContain("--repeat applies to one-shot runs");
+      expect(f.calls.experiments).toHaveLength(0);
+    } finally {
+      f.stop();
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test(
+    "a deployment without repetitions is named, and the same checkpoint then runs without --repeat",
+    async () => {
+      const f = hueStandIn({ refuseRepetitions: true });
+      const cwd = await workspace();
+      try {
+        const refused = await hue(runArgs(f, cwd, "--repeat", "2"), { cwd });
+        expect(refused.status).toBe(1);
+        expect(refused.stderr).toContain("Error: This Hue server does not support --repeat");
+        const single = await hue(runArgs(f, cwd), { cwd });
+        expect(single.stderr).toBe("");
+        expect(single.status).toBe(0);
+        const direct = hueStandIn({ refuseRepetitions: true, answerOnlyScenario: true });
+        try {
+          const args = (...extra: string[]) => [
+            "--case",
+            direct.scenario.id,
+            "--command",
+            `${process.execPath} ${join(cwd, "agent-command.mjs")}`,
+            "--origin",
+            direct.baseUrl,
+            "--wait",
+            "0",
+            "--checkpoint-dir",
+            join(cwd, "direct-checkpoints"),
+            ...extra,
+          ];
+          const directRefused = await hue(args("--repeat", "2"), { cwd });
+          expect(directRefused.stderr).toContain("This Hue server does not support --repeat");
+          expect((await hue(args(), { cwd })).status).toBe(0);
+        } finally {
+          direct.stop();
+        }
       } finally {
         f.stop();
         await rm(cwd, { recursive: true, force: true });

@@ -75,6 +75,7 @@ import type { JsonValue } from "../types.js";
 import { DEFAULT_ENV_FILE, envFileArgument, envFileOptions } from "./env-file.js";
 import { runCiEvalCommand, type ExecuteCiRun } from "./eval-ci.js";
 import { closedMessage, RunCloser } from "./eval-interrupt.js";
+import { caseRates, rate, type TrialCaseState } from "./eval-reports.js";
 import {
   driveTurns,
   scriptedConversation,
@@ -204,7 +205,12 @@ Output and limits:
                                   same command to resume (the default), or cancel its
                                   unfinished cases and finish it (the default when CI is set
                                   to anything but 0 or false)
-  --concurrency <n>               Cases in flight, positive integer (default: 20)
+  --concurrency <n>               Cases in flight, positive integer (default: 20); each
+                                  repetition of a case counts as one
+  --repeat <n>                    One-shot: run each case n times in one run, 1 to 10
+                                  (default: 1), each time with a fresh world for world cases
+  --min-pass-rate <r>             With --repeat: share of a case's repetitions that must pass,
+                                  0 to 1 (default: 1, every repetition)
   --trace-not-accepted <policy>   A case whose telemetry Hue did not accept in time: fail_case
                                   (default) completes it as failed with the evidence omitted;
                                   pending completes it in its true state with the trace still to
@@ -220,7 +226,8 @@ Output and limits:
 HUE_API_KEY must be a "Read and write" project key; it is never printed.
 Code evaluators pinned to a direct run are graded by Hue's executor after the upload; the wait
 covers them. Exit codes: 0 every case passed, 1 a case failed, errored, is inconclusive or is
-incomplete, 2 usage error, 130 interrupted.
+incomplete, 2 usage error, 130 interrupted. With --repeat, a case passes when every repetition
+has a verdict and at least --min-pass-rate of them passed.
 `;
 
 /** Thrown for invalid arguments or configuration; exits with status 2. */
@@ -301,6 +308,8 @@ function parse(argv: string[]) {
         "checkpoint-dir": { type: "string" },
         "on-interrupt": { type: "string" },
         concurrency: { type: "string" },
+        repeat: { type: "string" },
+        "min-pass-rate": { type: "string" },
         timeout: { type: "string" },
         wait: { type: "string" },
         help: { type: "boolean", short: "h", default: false },
@@ -323,6 +332,19 @@ function integer(
   if (!Number.isInteger(parsed) || parsed < min || parsed > max)
     throw new UsageError(`--${name} must be an integer between ${min} and ${max}`);
   return parsed;
+}
+
+/** `--repeat` and `--min-pass-rate`: how many times each case runs, and the share of its
+ * repetitions a case must pass. */
+function repeatOptions(values: { repeat?: string; "min-pass-rate"?: string }) {
+  const repeat = integer("repeat", values.repeat, 1, 1, 10);
+  const text = values["min-pass-rate"];
+  if (text === undefined) return { repeat, minPassRate: 1 };
+  if (repeat === 1) throw new UsageError("--min-pass-rate applies to --repeat 2 or more");
+  const minPassRate = text.trim() ? Number(text) : Number.NaN;
+  if (!(minPassRate >= 0 && minPassRate <= 1))
+    throw new UsageError("--min-pass-rate must be a number from 0 to 1");
+  return { repeat, minPassRate };
 }
 
 function slug(value: string): string {
@@ -1147,6 +1169,150 @@ const inconclusive = (item: CaseVerdict): boolean =>
 const stateLabel = (item: CaseVerdict): string =>
   inconclusive(item) ? "INCONCLUSIVE" : STATE_LABEL[item.state];
 
+/** A table with a dashed rule under its header, each column as wide as its widest cell. */
+function printColumns(header: string[], rows: string[][], output: Output): void {
+  const widths = header.map((cell, index) =>
+    Math.max(cell.length, ...rows.map((row) => row[index]!.length)),
+  );
+  const line = (cells: string[]) =>
+    cells
+      .map((cell, index) => cell.padEnd(widths[index]!))
+      .join("  ")
+      .trimEnd();
+  output.log(line(header));
+  output.log(widths.map((width) => "-".repeat(width)).join("  "));
+  for (const row of rows) output.log(line(row));
+}
+
+/** Why a row did not pass: its scorer errors and explanations, or its state. */
+function logDetails(item: CaseVerdict, label: string, output: Output): void {
+  if (item.state === "passed") return;
+  const details = [...item.errors.map((type) => `scorer error ${type}`), ...item.explanations];
+  for (const detail of details.length ? details : [stateLabel(item).toLowerCase()])
+    output.log(`  ${label}: ${detail}`);
+}
+
+/** One case of a run that repeats its cases: its rows in repetition order and its rates. */
+interface RepeatedCase extends ReturnType<typeof caseRates> {
+  caseId: string;
+  externalKey: string;
+  rows: CaseVerdict[];
+  states: TrialCaseState[];
+}
+
+/** Groups verdict rows by case; a run without repetitions gives each case one row (1/1 or 0/1). */
+function repeatedCases(rows: CaseVerdict[], minPassRate: number): RepeatedCase[] {
+  const byCase = new Map<string, CaseVerdict[]>();
+  for (const row of rows) byCase.set(row.caseId, [...(byCase.get(row.caseId) ?? []), row]);
+  return [...byCase.values()].map((caseRows) => {
+    caseRows.sort((a, b) => (a.repetition ?? 1) - (b.repetition ?? 1));
+    const states = caseRows.map(
+      (row): TrialCaseState =>
+        row.state === "passed" || row.state === "failed" ? row.state : "undecided",
+    );
+    return {
+      caseId: caseRows[0]!.caseId,
+      externalKey: caseRows[0]!.externalKey,
+      rows: caseRows,
+      states,
+      ...caseRates(states, minPassRate),
+    };
+  });
+}
+
+const percent = (value: number | null) => (value === null ? "-" : `${Math.round(value * 100)}%`);
+
+/** Passes over executions with a verdict across every case, and how many cases passed. */
+function repeatTotals(cases: RepeatedCase[]) {
+  const sum = (count: (item: RepeatedCase) => number) =>
+    cases.reduce((total, item) => total + count(item), 0);
+  const passes = sum((item) => item.passes);
+  const scored = sum((item) => item.scored);
+  return {
+    cases: cases.length,
+    passed: cases.filter((item) => item.passed).length,
+    passedEveryRepetition: cases.filter((item) => item.passes === item.total).length,
+    executions: sum((item) => item.total),
+    passes,
+    scored,
+    passRate: rate(passes, scored),
+  };
+}
+
+/** The verdicts of a run that repeats its cases: one row per case with its passes and rate. */
+function renderRepeatTable(
+  verdicts: ExperimentVerdicts,
+  cases: RepeatedCase[],
+  minPassRate: number,
+  output: Output,
+): void {
+  printColumns(
+    ["Case", "Passed", "Rate", "Result"],
+    cases.map((item) => [
+      item.externalKey,
+      `${item.passes}/${item.total}`,
+      percent(item.passRate),
+      item.passed ? "PASSED" : item.scored < item.total ? "INCOMPLETE" : "FAILED",
+    ]),
+    output,
+  );
+  for (const item of cases)
+    for (const row of item.rows)
+      logDetails(row, `${item.externalKey} #${row.repetition ?? 1}`, output);
+  const totals = repeatTotals(cases);
+  const plural = totals.cases === 1 ? "case" : "cases";
+  output.log(
+    [
+      `Pass rate ${percent(totals.passRate)} (${totals.passes}/${totals.scored})`,
+      `${totals.passedEveryRepetition} of ${totals.cases} ${plural} passed every repetition`,
+      ...(minPassRate < 1
+        ? [`${totals.passed} of ${totals.cases} reached the minimum pass rate ${minPassRate}`]
+        : []),
+      ...(totals.scored < totals.executions
+        ? [`${totals.executions - totals.scored} without a verdict`]
+        : []),
+    ].join(" · "),
+  );
+  if (!verdicts.results.complete)
+    output.log("Hue checks are still running; rerun with a longer --wait or open the run URL.");
+}
+
+/** Per-case change between a baseline and the current run by passes over repetitions, when
+ * either repeats its cases. */
+interface RateComparison {
+  improvements: number;
+  regressions: number;
+  unchanged: number;
+  cases: {
+    externalKey: string;
+    /** Passes over repetitions, such as `3/5`, or `missing`. */
+    before: string;
+    after: string;
+    change: "improved" | "regressed" | "unchanged";
+  }[];
+}
+
+function compareRates(current: RepeatedCase[], baseline: RepeatedCase[]): RateComparison {
+  const before = new Map(baseline.map((item) => [item.externalKey, item]));
+  const after = new Map(current.map((item) => [item.externalKey, item]));
+  const comparison: RateComparison = { improvements: 0, regressions: 0, unchanged: 0, cases: [] };
+  const text = (item: RepeatedCase | undefined) =>
+    item ? `${item.passes}/${item.total}` : "missing";
+  for (const externalKey of new Set([...after.keys(), ...before.keys()])) {
+    const previous = before.get(externalKey);
+    const next = after.get(externalKey);
+    // The sign of the change in rate, cross-multiplied (both totals are at least 1).
+    const delta =
+      previous && next ? next.passes * previous.total - previous.passes * next.total : 0;
+    const change = delta > 0 ? "improved" : delta < 0 ? "regressed" : "unchanged";
+    comparison[
+      change === "improved" ? "improvements" : change === "regressed" ? "regressions" : "unchanged"
+    ]++;
+    comparison.cases.push({ externalKey, before: text(previous), after: text(next), change });
+  }
+  return comparison;
+}
+
 export function renderTable(verdicts: ExperimentVerdicts, output: Output): void {
   const cases = verdicts.summary.cases;
   // A column per metric name; a name several evaluators report, such as two judges' `verdict`,
@@ -1188,23 +1354,8 @@ export function renderTable(verdicts: ExperimentVerdicts, output: Output): void 
     }),
     stateLabel(item),
   ]);
-  const widths = header.map((cell, index) =>
-    Math.max(cell.length, ...rows.map((row) => row[index]!.length)),
-  );
-  const line = (cells: string[]) =>
-    cells
-      .map((cell, index) => cell.padEnd(widths[index]!))
-      .join("  ")
-      .trimEnd();
-  output.log(line(header));
-  output.log(widths.map((width) => "-".repeat(width)).join("  "));
-  for (const row of rows) output.log(line(row));
-  for (const item of verdicts.summary.cases) {
-    if (item.state === "passed") continue;
-    const details = [...item.errors.map((type) => `scorer error ${type}`), ...item.explanations];
-    for (const detail of details.length ? details : [stateLabel(item).toLowerCase()])
-      output.log(`  ${item.externalKey}: ${detail}`);
-  }
+  printColumns(header, rows, output);
+  for (const item of verdicts.summary.cases) logDetails(item, item.externalKey, output);
   const totals = verdicts.summary.totals;
   const inconclusiveCount = cases.filter(inconclusive).length;
   const skipped = totals.skipped - inconclusiveCount;
@@ -1235,7 +1386,11 @@ export function renderTable(verdicts: ExperimentVerdicts, output: Output): void 
     output.log("Hue checks are still running; rerun with a longer --wait or open the run URL.");
 }
 
-function renderComparison(baselineId: string, comparison: VerdictComparison, output: Output): void {
+function renderComparison(
+  baselineId: string,
+  comparison: VerdictComparison | RateComparison,
+  output: Output,
+): void {
   output.log(
     `Baseline ${baselineId}: ${comparison.improvements} improved, ${comparison.regressions} regressed, ${comparison.unchanged} unchanged`,
   );
@@ -1790,7 +1945,7 @@ interface CaseReplies {
 function toJson(
   verdicts: ExperimentVerdicts,
   runUrl: string,
-  baseline?: { experimentId: string; comparison: VerdictComparison },
+  baseline?: { experimentId: string; comparison: VerdictComparison | RateComparison },
   extra: Record<string, JsonValue> = {},
   telemetry: TelemetryNotAccepted[] = [],
   replies?: CaseReplies,
@@ -1821,6 +1976,62 @@ function toJson(
   };
 }
 
+/** `--json` for a run that repeats its cases: each case with its rates and one entry per
+ * repetition (the verdict row, its stored reply and any telemetry failure). */
+function toRepeatJson(
+  verdicts: ExperimentVerdicts,
+  cases: RepeatedCase[],
+  minPassRate: number,
+  runUrl: string,
+  baseline: { experimentId: string; comparison: VerdictComparison | RateComparison } | undefined,
+  extra: Record<string, JsonValue> = {},
+  telemetry: TelemetryNotAccepted[] = [],
+  replies: CaseReplies,
+) {
+  const notAccepted = new Map(telemetry.map((entry) => [entry.executionId, entry.issues]));
+  return {
+    experimentId: verdicts.experimentId,
+    runId: verdicts.runId,
+    runUrl,
+    complete: verdicts.results.complete,
+    repetitions: verdicts.repetitions,
+    minPassRate,
+    cases: cases.map((item) => ({
+      caseId: item.caseId,
+      externalKey: item.externalKey,
+      passed: item.passed,
+      repetitions: {
+        passes: item.passes,
+        scored: item.scored,
+        total: item.total,
+        passRate: item.passRate,
+        states: item.states,
+      },
+      executions: item.rows.map((row) => ({
+        ...row,
+        reply: replies.replies.get(replyKey(row)) ?? null,
+        ...(replies.unavailable.has(replyKey(row)) ? { replyUnavailable: true } : {}),
+        ...(row.executionId && notAccepted.has(row.executionId)
+          ? {
+              telemetry: {
+                code: TELEMETRY_NOT_ACCEPTED,
+                issues: notAccepted.get(row.executionId)!,
+              },
+            }
+          : {}),
+      })),
+    })),
+    totals: repeatTotals(cases),
+    ...extra,
+    ...(baseline
+      ? { baseline: { experimentId: baseline.experimentId, ...baseline.comparison } }
+      : {}),
+  };
+}
+
+/** A repetition's key among the replies: its case and repetition. */
+const replyKey = (row: CaseVerdict) => `${row.caseId}:${row.repetition ?? 1}`;
+
 /** Says, once per execution, that a case failed because Hue did not accept its telemetry, with
  * sanitized counts: as the case completes, or from the report for a case an earlier, interrupted
  * run completed. */
@@ -1847,8 +2058,12 @@ function withTelemetryFailures(
 ): ExperimentVerdicts {
   if (!telemetry.length) return verdicts;
   const failed = new Set(telemetry.map((entry) => entry.caseId));
+  // A repeated case's row is one repetition: only the execution whose telemetry failed fails.
+  const failedExecutions = new Set(telemetry.map((entry) => entry.executionId));
   const cases = verdicts.summary.cases.map((item) =>
-    failed.has(item.caseId) ? { ...item, state: "error" as const, passed: false } : item,
+    (item.repetition ? failedExecutions.has(item.executionId ?? "") : failed.has(item.caseId))
+      ? { ...item, state: "error" as const, passed: false }
+      : item,
   );
   const totals = {
     cases: cases.length,
@@ -2073,6 +2288,7 @@ async function readAndReportVerdicts(
   signal: AbortSignal,
 ): Promise<number> {
   const wait = integer("wait", values.wait, 300, 0, 86_400);
+  const { minPassRate } = repeatOptions(values);
   output.log("Waiting for Hue checks...");
   const verdicts = withTelemetryFailures(
     await collectExperimentVerdicts(client, {
@@ -2091,7 +2307,13 @@ async function readAndReportVerdicts(
     );
     return 130;
   }
-  let baseline: { experimentId: string; comparison: VerdictComparison } | undefined;
+  // A run that repeats its cases is read per case: its passes over repetitions.
+  const repeated = verdicts.repetitions
+    ? repeatedCases(verdicts.summary.cases, minPassRate)
+    : undefined;
+  let baseline:
+    | { experimentId: string; comparison: VerdictComparison | RateComparison }
+    | undefined;
   if (baselineId) {
     const previous = await collectExperimentVerdicts(client, {
       experimentId: baselineId,
@@ -2099,10 +2321,29 @@ async function readAndReportVerdicts(
     });
     baseline = {
       experimentId: baselineId,
-      comparison: compareVerdicts(verdicts.summary, previous.summary),
+      comparison:
+        verdicts.repetitions || previous.repetitions
+          ? compareRates(
+              repeatedCases(verdicts.summary.cases, minPassRate),
+              repeatedCases(previous.summary.cases, minPassRate),
+            )
+          : compareVerdicts(verdicts.summary, previous.summary),
     };
   }
-  if (values.json) {
+  if (values.json && repeated) {
+    const replies = await caseReplies(
+      client,
+      verdicts.summary.cases.map((row) => ({ caseId: replyKey(row), subjectId: row.subjectId })),
+      signal,
+    );
+    if (replies.unavailable.size)
+      output.error(
+        `Warning: Hue did not return the stored reply of ${replies.unavailable.size} ${replies.unavailable.size === 1 ? "execution" : "executions"}; they carry "replyUnavailable": true.`,
+      );
+    process.stdout.write(
+      `${JSON.stringify(toRepeatJson(verdicts, repeated, minPassRate, run.runUrl, baseline, run.extra, run.telemetryNotAccepted, replies))}\n`,
+    );
+  } else if (values.json) {
     const replies = await caseReplies(client, verdicts.summary.cases, signal);
     if (replies.unavailable.size)
       output.error(
@@ -2112,7 +2353,8 @@ async function readAndReportVerdicts(
       `${JSON.stringify(toJson(verdicts, run.runUrl, baseline, run.extra, run.telemetryNotAccepted, replies))}\n`,
     );
   } else {
-    renderTable(verdicts, output);
+    if (repeated) renderRepeatTable(verdicts, repeated, minPassRate, output);
+    else renderTable(verdicts, output);
     if (baseline) renderComparison(baseline.experimentId, baseline.comparison, output);
     output.log(`Run: ${run.runUrl}`);
     output.log(`Run id: ${verdicts.experimentId} (MCP get_run, list_run_items)`);
@@ -2120,7 +2362,19 @@ async function readAndReportVerdicts(
   }
   const totals = verdicts.summary.totals;
   if (run.telemetryNotAccepted?.length) return 1;
+  if (repeated)
+    return verdicts.results.complete && repeated.length && repeated.every((item) => item.passed)
+      ? 0
+      : 1;
   return verdicts.results.complete && totals.cases > 0 && totals.passed === totals.cases ? 0 : 1;
+}
+
+/** A run Hue refused to create with HTTP 400 while asked to repeat its cases: a deployment that
+ * predates repetitions refuses the field. Any other error passes through unchanged. */
+function unsupportedRepeat(error: unknown, repeat: number): unknown {
+  return repeat > 1 && error instanceof HueApiError && error.status === 400
+    ? new Error("This Hue server does not support --repeat")
+    : error;
 }
 
 function parseBaseline(value: string | undefined): string | undefined {
@@ -2151,6 +2405,7 @@ async function runOnce(
   const baselineId = parseBaseline(values.baseline);
   const mode = parseMode(values.mode);
   integer("wait", values.wait, 300, 0, 86_400);
+  const { repeat } = repeatOptions(values);
   const pins = await resolveSelection(client, values, output);
   const selection = await inspectSelection(client, pins, mode);
   if (values.check) return checkRun(client, values, pins, selection, agent, output);
@@ -2192,6 +2447,7 @@ async function runOnce(
           scorerVersionIds: [...pins.scorerVersionIds].sort(),
           agent,
           ...(pins.caseIds ? { caseIds: [...pins.caseIds].sort() } : {}),
+          ...(repeat > 1 ? { repeat } : {}),
         }),
         source: {
           directory: checkpointDirectory,
@@ -2229,6 +2485,7 @@ async function runOnce(
           output,
           signal,
           concurrency,
+          repeat,
           baselineId,
           judging,
           checkpointDirectory,
@@ -2252,6 +2509,7 @@ async function runOnce(
           datasetVersionId: pins.datasetVersionId,
           scorerVersionIds: pins.scorerVersionIds,
           ...(pins.caseIds ? { caseIds: pins.caseIds } : {}),
+          ...(repeat > 1 ? { repetitions: repeat } : {}),
         },
         runName,
         // Outputs, error messages and explanations are stored unless opted out; --content governs
@@ -2280,7 +2538,7 @@ async function runOnce(
         async onProgress(event: SimulationProgress) {
           if (event.type === "run_created") {
             runUrl = event.runUrl;
-            closer?.created(event.experimentId, event.runUrl);
+            closer?.created(event.experimentId, event.runUrl, repeat);
             output.log(`Run: ${event.runUrl}`);
             output.log(`Run id: ${event.experimentId} (MCP get_run, list_run_items)`);
             try {
@@ -2295,7 +2553,8 @@ async function runOnce(
             }
             return;
           }
-          const label = caseKeys.get(event.caseId) ?? event.caseId;
+          const key = caseKeys.get(event.caseId) ?? event.caseId;
+          const label = event.repetition ? `${key} #${event.repetition}` : key;
           if (event.type === "world_preparing") {
             if (preparingLogged(event.caseId))
               output.log(`[${label}] waiting for World preparation`);
@@ -2323,6 +2582,7 @@ async function runOnce(
           { kind: "simulation", projectId: project.id, baseUrl: client.baseUrl },
           closed.id,
         );
+      if (!runUrl) throw unsupportedRepeat(error, repeat);
       throw error;
     }
     closer?.settled(true);
@@ -2375,6 +2635,7 @@ async function checkRun(
     }
   }
   const { kind, cases, worldCases, refusal } = selection;
+  const { repeat } = repeatOptions(values);
   const unsaved = !pins.saved && !values["save-version"];
   // What each kind of run gives its cases: a direct run gives no case a world, a simulation
   // run gives every case one (and is refused over cases that pin none), a mixed run gives one
@@ -2397,6 +2658,7 @@ async function checkRun(
     mode: kind,
     worldCases: kind === "direct" ? 0 : worldCases,
     directCases: kind === "direct" ? cases : cases - worldCases,
+    ...(repeat > 1 ? { repetitions: repeat, executions: cases * repeat } : {}),
     agent: { key: agent.key, revision: agent.revision, concurrency: values.concurrency ?? "20" },
   };
   if (values.json) process.stdout.write(`${JSON.stringify({ check })}\n`);
@@ -2414,6 +2676,10 @@ async function checkRun(
           ? `Mode: simulation; ${worlds}`
           : `Mode: mixed; ${worlds}, and ${check.directCases} ${check.directCases === 1 ? "case answers" : "cases answer"} without one`,
     );
+    if (repeat > 1)
+      output.log(
+        `Repetitions: ${repeat}; ${cases} ${cases === 1 ? "case" : "cases"} × ${repeat} = ${cases * repeat} executions${worldCases && kind !== "direct" ? ", each world case in a fresh world every time" : ""}`,
+      );
     output.log(`Agent: ${agent.key} @ ${agent.revision}`);
   }
   if (refusal) {
@@ -2467,6 +2733,7 @@ async function runExperimentAttempt(
     output: Output;
     signal: AbortSignal;
     concurrency: number;
+    repeat: number;
     baselineId: string | undefined;
     judging?: JudgeCheckpoint;
     checkpointDirectory: string;
@@ -2493,6 +2760,7 @@ async function runExperimentAttempt(
       scorerVersionIds: [...pins.scorerVersionIds].sort(),
       config,
       ...(pins.caseIds ? { caseIds: [...pins.caseIds].sort() } : {}),
+      ...(run.repeat > 1 ? { repeat: run.repeat } : {}),
     });
     let attempt = await store.read<ExperimentAttempt>("active-attempt");
     if (attempt && attempt.stage !== "completed" && attempt.selectionDigest !== selectionDigest)
@@ -2504,21 +2772,33 @@ async function runExperimentAttempt(
       await store.write("active-attempt", attempt);
     }
     if (!attempt.experimentId) {
-      const experiment = await client.createExperiment({
-        idempotencyKey: attempt.idempotencyKey,
-        name: run.runName.slice(0, 100),
-        datasetVersionId: pins.datasetVersionId,
-        scorerVersionIds: pins.scorerVersionIds,
-        config,
-        ...(pins.caseIds ? { caseIds: pins.caseIds } : {}),
-      });
+      const experiment = await client
+        .createExperiment({
+          idempotencyKey: attempt.idempotencyKey,
+          name: run.runName.slice(0, 100),
+          datasetVersionId: pins.datasetVersionId,
+          scorerVersionIds: pins.scorerVersionIds,
+          config,
+          ...(pins.caseIds ? { caseIds: pins.caseIds } : {}),
+          ...(run.repeat > 1 ? { repetitions: run.repeat } : {}),
+        })
+        .catch(async (error: unknown) => {
+          const unsupported = unsupportedRepeat(error, run.repeat);
+          // Hue refused to create the run, so there is nothing to resume: the same command
+          // without --repeat starts afresh.
+          if (unsupported !== error) {
+            attempt!.stage = "completed";
+            await store.write("active-attempt", attempt);
+          }
+          throw unsupported;
+        });
       attempt.experimentId = experiment.id;
       attempt.stage = "running";
       await store.write("active-attempt", attempt);
     }
     experimentId = attempt.experimentId;
     runUrl = new URL(`/runs/${experimentId}`, connection.baseUrl).toString();
-    closer?.created(experimentId, runUrl);
+    closer?.created(experimentId, runUrl, run.repeat);
     output.log(`Run: ${runUrl}`);
     output.log(`Run id: ${experimentId} (MCP get_run, list_run_items)`);
     // Each agent call is recorded, so an interrupted run's close knows which cases the runner
@@ -2544,7 +2824,10 @@ async function runExperimentAttempt(
         environmentEvidence: "when_pinned",
         async target(inputs, context) {
           if (signal.aborted) throw new TargetCancelledError();
-          const label = context.item.externalKey;
+          const label =
+            context.repetitions > 1
+              ? `${context.item.externalKey} #${context.repetition}`
+              : context.item.externalKey;
           if (environmentClient && pinsWorld(context.item))
             return runEnvironmentTarget({
               client,
@@ -2601,7 +2884,7 @@ async function runExperimentAttempt(
           const count =
             result instanceof TargetResult ? result.files.length : result === undefined ? 0 : null;
           output.log(
-            `[${context.item.externalKey}] ${count === null ? "answer returned" : `${count} file${count === 1 ? "" : "s"} produced`}`,
+            `[${label}] ${count === null ? "answer returned" : `${count} file${count === 1 ? "" : "s"} produced`}`,
           );
           return result;
         },
@@ -2944,6 +3227,11 @@ export async function runEvalCommand(argv: string[]): Promise<number> {
     traceNotAcceptedPolicy(values["trace-not-accepted"]);
     if (values.worker && values["on-interrupt"] !== undefined)
       throw new UsageError("--on-interrupt applies to one-shot runs");
+    if (values.worker && (values.repeat !== undefined || values["min-pass-rate"] !== undefined))
+      throw new UsageError(
+        "--repeat applies to one-shot runs; Hue sets a launched run's repetitions",
+      );
+    repeatOptions(values);
     const onInterrupt = interruptPolicy(values["on-interrupt"]);
     const turns = turnsMode(values.turns);
     json = values.json;

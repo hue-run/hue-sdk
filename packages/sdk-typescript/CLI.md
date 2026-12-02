@@ -1263,6 +1263,50 @@ every case of the saved version; there is no case subset.
 `--concurrency 1` runs cases serially. Any positive safe integer takes precedence.
 Each case keeps its own files, environment and checkpoint.
 
+### Run each case more than once
+
+An agent can pass a case once and fail it the next time. `--repeat <n>` (1 to 10) runs each case
+of a one-shot run n times in one run, to show how often the agent passes each case:
+
+```sh
+npx -y @hue-run/sdk eval --set "Refund flow" --command "node agent.mjs" --repeat 5
+```
+
+Each repetition is its own execution with its own attempts. A world case gets a fresh world each
+time, started from the same World version. `--concurrency` counts each repetition as one case, so
+10 cases repeated 5 times run 20 at a time by default. Progress lines name the repetition, for
+example `[refund #3] world created`.
+
+The verdict table has one row per case: its passes out of n, its pass rate over the repetitions
+that have a verdict, and the reasons each failing repetition gives:
+
+```text
+Case    Passed  Rate  Result
+------  ------  ----  ------
+refund  4/5     80%   FAILED
+  refund #3: No refund was recorded in the world journal.
+Pass rate 80% (4/5) · 0 of 1 case passed every repetition
+```
+
+A case passes when every repetition has a verdict and every one passed. `--min-pass-rate <r>`
+(0 to 1) lowers the share of its repetitions a case must pass; the summary then also counts the
+cases that reach it, and `INCOMPLETE` marks a case with a repetition that has no verdict. The
+command exits 0 only when every case passes.
+
+With `--json`, each case has `passed`, `repetitions: {passes, scored, total, passRate, states}`
+(one state per repetition: `passed`, `failed` or `undecided`) and `executions`, one verdict row
+per repetition with its `repetition`, `executionId` and `reply`. `totals` has `cases`, `passed`,
+`passedEveryRepetition`, `executions`, `passes`, `scored` and `passRate`; the document also has
+`repetitions` and `minPassRate`. `--baseline` compares each case's passes out of its repetitions,
+for example `refund: 3/5 -> 5/5 (improved)`; a run without repetitions counts as 1/1 or 0/1.
+`--check` prints how many executions the run would start.
+
+`--repeat` is part of the run's checkpoint identity, so an interrupted run resumes only with the
+same value; `--min-pass-rate` is not. `--worker` refuses `--repeat`, since Hue sets a launched
+run's repetitions, and so does `--ci`, whose `--trials` runs a selection several times. Without
+`--repeat`, the CLI sends and prints what it did before. A Hue deployment that does not support
+repetitions refuses the run, and the CLI prints `This Hue server does not support --repeat`.
+
 The CLI requests the run's pinned `llm_judge` evaluators by default after outputs upload,
 before verdict polling, in direct, simulation and worker modes. `--no-judges` skips these requests;
 `--judges` remains accepted for existing commands. Requests use Hue's hosted judge budget;
@@ -1417,7 +1461,8 @@ Exit codes: `0` every case passed the evaluators that apply to it (advisory ones
 `1` a case failed, errored (including one no pinned evaluator applies to or decides), was skipped,
 was inconclusive (a required judge could not run or answer; the table says `INCONCLUSIVE` and the
 summary counts it apart from skipped cases) or Hue's checks were still pending at `--wait`, `2` usage or configuration error (including a missing key), `130`
-interrupted. On Node.js 22, load TypeScript adapters with `NODE_OPTIONS=--experimental-strip-types`;
+interrupted. With `--repeat`, `1` means a case did not reach its pass rate in every repetition (see
+[Run each case more than once](#run-each-case-more-than-once)). On Node.js 22, load TypeScript adapters with `NODE_OPTIONS=--experimental-strip-types`;
 non-erasable syntax (enums, parameter properties, namespaces) needs a loader such as `--import tsx`
 on any Node.js version.
 

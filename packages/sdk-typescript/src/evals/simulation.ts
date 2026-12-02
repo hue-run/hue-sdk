@@ -75,6 +75,8 @@ export type SimulationDefinition =
       name?: string;
       /** Some of the version's cases to run alone; every case when omitted. */
       caseIds?: string[];
+      /** Run each case this many times, 1 to 10, each in a fresh world; 1 when omitted. */
+      repetitions?: number;
     }
   | {
       /** Publish and resolve the repository-authored definition. */
@@ -117,6 +119,8 @@ export type SimulationProgress =
       executionId: string;
       /** Frozen experiment-case identity. */
       caseId: string;
+      /** Which run of the case, when the experiment runs each case more than once. */
+      repetition?: number;
       /** Isolated simulated-world identity. */
       environmentRunId: string;
     }
@@ -129,6 +133,8 @@ export type SimulationProgress =
       executionId: string;
       /** Frozen experiment-case identity. */
       caseId: string;
+      /** Which run of the case, when the experiment runs each case more than once. */
+      repetition?: number;
       /** How long Hue asked the run to wait before asking again, in milliseconds. */
       retryAfterMs?: number;
       /** Hue's bounded preparation progress, when its refusal carried one. */
@@ -143,6 +149,8 @@ export type SimulationProgress =
       executionId: string;
       /** Frozen experiment-case identity. */
       caseId: string;
+      /** Which run of the case, when the experiment runs each case more than once. */
+      repetition?: number;
       /** Isolated simulated-world identity. */
       environmentRunId: string;
       /** Stable attempt binding identity. */
@@ -351,6 +359,9 @@ function definitionIdentity(definition: SimulationDefinition): JsonValue {
       scorerVersionIds: [...definition.scorerVersionIds].sort(),
       config: definition.config ?? {},
       ...(definition.caseIds ? { caseIds: [...definition.caseIds].sort() } : {}),
+      ...(definition.repetitions && definition.repetitions > 1
+        ? { repetitions: definition.repetitions }
+        : {}),
     });
   return json(
     {
@@ -687,6 +698,7 @@ async function resolveExperiment(
       datasetVersionId: source.datasetVersionId,
       scorerVersionIds: source.evaluation.scorerVersions.map((item) => item.id),
       config: source.config,
+      ...(source.repetitions && source.repetitions > 1 ? { repetitions: source.repetitions } : {}),
     });
     return { experimentId: created.id, bindings: options.localScorers ?? [] };
   }
@@ -704,6 +716,9 @@ async function resolveExperiment(
       scorerVersionIds: [...scorerVersionIds],
       config: definition.config ?? {},
       ...(definition.caseIds ? { caseIds: [...definition.caseIds] } : {}),
+      ...(definition.repetitions && definition.repetitions > 1
+        ? { repetitions: definition.repetitions }
+        : {}),
     });
     return { experimentId: created.id, bindings: options.localScorers ?? [] };
   }
@@ -822,7 +837,20 @@ export async function runSimulation(options: RunSimulationOptions): Promise<Simu
     }
     let bindings = options.localScorers ?? [];
     if (!attempt.experimentId) {
-      const resolved = await resolveExperiment(options, definition, attempt.idempotencyKey);
+      const resolved = await resolveExperiment(options, definition, attempt.idempotencyKey).catch(
+        async (error: unknown) => {
+          // A deployment without repetitions refuses the field (HTTP 400) and creates nothing:
+          // the attempt is dropped, so the definition without repetitions can run next.
+          if (
+            definition.kind === "pins" &&
+            (definition.repetitions ?? 1) > 1 &&
+            error instanceof HueApiError &&
+            error.status === 400
+          )
+            await store.write("active-attempt", { ...attempt!, stage: "completed" });
+          throw error;
+        },
+      );
       attempt.experimentId = checkpointSegment(resolved.experimentId, "experiment id");
       bindings = resolved.bindings;
       attempt.stage = "running";
@@ -885,6 +913,7 @@ export async function runSimulation(options: RunSimulationOptions): Promise<Simu
               experimentId,
               executionId: context.executionId,
               caseId: context.item.id,
+              ...(context.repetitions > 1 ? { repetition: context.repetition } : {}),
             }),
           target: (targetInputs, targetContext) =>
             options.target(structuredClone(targetInputs), simulationTargetContext(targetContext)),

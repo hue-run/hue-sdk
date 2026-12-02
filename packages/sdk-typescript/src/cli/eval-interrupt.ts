@@ -50,7 +50,7 @@ export class RunCloser {
   readonly #agents = new Map<string, Agent>();
   /** The open world of each execution that has one. */
   readonly #worlds = new Map<string, string>();
-  #run: { id: string; url: string } | undefined;
+  #run: { id: string; url: string; repetitions: number } | undefined;
   #interruptedAt: number | undefined;
   /** The runner returned or threw: it saves nothing more, and a close not begun never begins. */
   #settled = false;
@@ -69,9 +69,10 @@ export class RunCloser {
     return this.#closing;
   }
 
-  /** The run Hue created; an interrupt that came first closes it now. */
-  created(id: string, url: string): void {
-    this.#run = { id, url };
+  /** The run Hue created, running each case `repetitions` times; an interrupt that came first
+   * closes it now. */
+  created(id: string, url: string, repetitions = 1): void {
+    this.#run = { id, url, repetitions };
     this.#begin();
   }
 
@@ -132,7 +133,7 @@ export class RunCloser {
     this.#closing = this.#close(this.#run, this.#interruptedAt).catch(() => undefined);
   }
 
-  async #close(run: { id: string; url: string }, interruptedAt: number) {
+  async #close(run: { id: string; url: string; repetitions: number }, interruptedAt: number) {
     const end = interruptedAt + CLOSE_MS;
     const left = () => Math.floor(end - performance.now());
     // Node.js takes whole milliseconds only.
@@ -174,13 +175,26 @@ export class RunCloser {
       cancelled++;
     };
     const answered: Execution[] = [];
-    await each(deadline, await runItems(client, run.id), async ({ id, execution }) => {
+    // Each repetition of a case is a slot of its own; the first keeps the keys of a run without
+    // repetitions.
+    const slots = (await runItems(client, run.id)).flatMap((item) =>
+      Array.from({ length: run.repetitions }, (_, index) => ({
+        id: item.id,
+        repetition: index + 1,
+        execution:
+          run.repetitions > 1
+            ? (item.executions?.find((entry) => entry.repetition === index + 1) ?? null)
+            : item.execution,
+      })),
+    );
+    await each(deadline, slots, async ({ id, repetition, execution }) => {
       // Hue finishes a run once every case's latest attempt has ended, so a case that never
       // started gets an attempt, cancelled at once.
       if (!execution)
         return cancel(
           await client.startExecution(run.id, id, {
-            idempotencyKey: `interrupted:${run.id}:${id}`,
+            idempotencyKey: `interrupted:${run.id}:${id}${repetition > 1 ? `:${repetition}` : ""}`,
+            ...(repetition > 1 ? { repetition } : {}),
           }),
         );
       if (execution.state !== "started") return;

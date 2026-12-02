@@ -897,6 +897,8 @@ export class EvaluationClient {
     tags?: string[];
     /** Some of the version's cases: the experiment lists, starts and finishes only these. */
     caseIds?: string[];
+    /** Run each case this many times, 1 to 10, each run its own execution; omit for 1. */
+    repetitions?: number;
   }) {
     return this.request<{
       /** Experiment ID. */
@@ -927,9 +929,13 @@ export class EvaluationClient {
       `/experiments/${uuid(id)}/items${this.page(page)}`,
     );
   }
-  /** Reads one frozen case of an experiment. */
-  getExperimentCase(id: string, caseId: string) {
-    return this.request<ExperimentCase>("GET", `/experiments/${uuid(id)}/items/${uuid(caseId)}`);
+  /** Reads one frozen case of an experiment, with run variables rendered for `repetition` (1
+   * when omitted). */
+  getExperimentCase(id: string, caseId: string, repetition = 1) {
+    return this.request<ExperimentCase>(
+      "GET",
+      `/experiments/${uuid(id)}/items/${uuid(caseId)}${repetition > 1 ? `?repetition=${repetition}` : ""}`,
+    );
   }
   /** Starts (or, with the same key, replays) a target execution for a case. */
   startExecution(id: string, caseId: string, input: StartExecution) {

@@ -5,7 +5,7 @@ Code runs eval sets against a local target with `@hue-run/sdk/evals` (TypeScript
 ## Sub-features
 
 - `eval-client` creates and reads eval sets, evaluators and runs through `/api/v1` paths.
-- `eval-runner` runs targets, scores locally, checkpoints and resumes.
+- `eval-runner` runs targets, scores locally, checkpoints and resumes. An experiment with `repetitions` runs each case once per repetition, each with its own execution, checkpoint and `repetition` in the target context; `collectExperimentVerdicts` returns a row per repetition. `hue eval --repeat` drives it (see [hue CLI](hue-cli.md)).
 - `eval-upload-handoff` calls optional replayable `onUploaded` hooks before simulation attempt completion or worker queue acknowledgment. A failed handoff preserves uploaded outputs for recovery.
 - `eval-direct` runs direct cases and files (TypeScript).
 - `eval-world-reference` admits cases built from a trace and pinned to a user World: a worker that supplies `target` declares `world-model-reference:v1` beside `environment:v1` (TypeScript; `hue eval --worker` included) and both evaluation clients send `X-Hue-World-Reference: 1` on every request. A case whose read lists `worldModelReference` with a null `environmentVersionId` is a World case at every decision (`pinsWorld`): `hue eval --check` counts it in `worldCases`, the worker and runner take the World path, and the World is created from the execution with no `environmentVersionId`.
