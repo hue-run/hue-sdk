@@ -1254,6 +1254,62 @@ test("an agent command's key skips its interpreter, a Windows executable name in
   expect(derivedAgentKey("adapters/support-bot.ts", "node other.mjs")).toBe("support-bot");
 });
 
+test("an environment assignment before an agent command never reaches its key", () => {
+  for (const command of [
+    "OPENAI_API_KEY=sk-canary node agent.js",
+    'OPENAI_API_KEY="sk canary" node agent.js',
+    "OPENAI_API_KEY='sk canary' node agent.js",
+    "OPENAI_API_KEY=sk\\ canary node agent.js",
+    "OPENAI_API_KEY=$'sk\\' canary' node agent.js",
+    "OPENAI_API_KEY=$(op read op://vault/canary) node agent.js",
+    'OPENAI_API_KEY="$(echo "sk canary")" node agent.js',
+    "OPENAI_API_KEY=`echo sk canary` node agent.js",
+    "OPENAI_API_KEY=${FALLBACK:-sk canary} node agent.js",
+    "OPENAI_API_KEY+=sk-canary node agent.js",
+    "A=1 OPENAI_API_KEY=sk=canary/path node agent.js",
+    "OPENAI_API_KEY=sk-canary\tnode\tagent.js",
+    "env -i OPENAI_API_KEY=sk-canary python3 agent.py",
+    'env "OPENAI_API_KEY=sk-canary" node agent.js',
+    "env MY-KEY=sk-canary node agent.js",
+    "env A/B=sk-canary node agent.js",
+    "A=1 \\\nOPENAI_API_KEY=sk-canary \\\nnode agent.js",
+    // The shell joins a continuation inside a value into one word.
+    "OPENAI_API_KEY=sk-\\\ncanary node agent.js",
+  ])
+    expect(derivedAgentKey(undefined, command)).toBe("agent");
+  // An operator joined to the assignment still separates it.
+  expect(derivedAgentKey(undefined, "true;OPENAI_API_KEY=sk-canary node agent.js")).toBe("true");
+  expect(derivedAgentKey(undefined, "sh -c '(OPENAI_API_KEY=sk-canary node agent.js)'")).toBe("sh");
+  expect(derivedAgentKey(undefined, "sh -c 'true;OPENAI_API_KEY=sk-canary node agent.js'")).toBe(
+    "sh",
+  );
+  // A `sh -c` string that starts with an assignment is the assignment's word: the shell is left.
+  expect(derivedAgentKey(undefined, 'bash -c "OPENAI_API_KEY=sk-canary node agent.js"')).toBe(
+    "bash",
+  );
+  // A quote left open makes the rest the value: no word is left, so the CLI falls back to `agent`.
+  for (const command of [
+    'OPENAI_API_KEY="sk-canary node agent.js',
+    'OPENAI_API_KEY="sk-canary node agent.js\\',
+    "OPENAI_API_KEY=sk-canary",
+  ])
+    expect(derivedAgentKey(undefined, command)).toBe("");
+});
+
+test("an agent command without an environment assignment keeps the key it had", () => {
+  // The checkpoint directory is named after the key, so these must not move.
+  for (const [command, key] of [
+    ["node agent.mjs", "agent"],
+    ["npx tsx scripts/run-case.ts", "run-case"],
+    ['node "my agent.js"', "my"],
+    ["--x=y ./agent.mjs", "agent"],
+    ["a.b=c node agent.js", "a"],
+    ["C:\\nodejs\\node.exe .\\agent.mjs", "agent"],
+    ["", ""],
+  ])
+    expect(derivedAgentKey(undefined, command)).toBe(key);
+});
+
 describe("hue eval", () => {
   test(
     "simulation mode requests pinned model judges by default",
@@ -1300,6 +1356,46 @@ describe("hue eval", () => {
           runId: document.runId,
           body: { jobs: [{ scorerVersionId: version.id }] },
         });
+      } finally {
+        f.stop();
+        await rm(cwd, { recursive: true, force: true });
+      }
+    },
+    SPAWN_TIMEOUT,
+  );
+
+  test(
+    "an environment assignment in --command reaches no run name, agent key, request or path",
+    async () => {
+      const f = hueStandIn();
+      const cwd = await workspace();
+      const canary = `sk-canary-${randomUUID()}`;
+      try {
+        const result = await hue(
+          [
+            "--scenario",
+            "Refund flow",
+            "--command",
+            `OPENAI_API_KEY=${canary} ${process.execPath} agent-command.mjs`,
+            "--origin",
+            f.baseUrl,
+            "--wait",
+            "0",
+          ],
+          { cwd },
+        );
+        expect(result.status).toBe(0);
+        // The key comes from the script, as without the assignment.
+        expect(f.calls.experiments.map((experiment) => experiment.name)).toEqual([
+          expect.stringMatching(/^agent-command @ /),
+        ]);
+        expect(result.stdout + result.stderr).not.toContain("canary");
+        const sent = JSON.stringify({ ...f.calls, otlpBodies: undefined });
+        expect(sent).not.toContain("canary");
+        expect(Buffer.concat(f.calls.otlpBodies).includes("canary")).toBe(false);
+        const paths = await readdir(cwd, { recursive: true });
+        expect(paths.filter((path) => path.includes("canary"))).toEqual([]);
+        expect(paths).toContain(join(".hue", "eval", "agent-command"));
       } finally {
         f.stop();
         await rm(cwd, { recursive: true, force: true });
