@@ -1438,24 +1438,27 @@ the case counts as an error in the table and JSON whatever its scores, and the c
 Counts carry signals, kinds, HTTP statuses and record numbers only, never content or credentials.
 Resumable checkpoints live in `.hue/eval/<agent-key>/<project id>/` (a `.gitignore` is written
 inside `.hue/eval/`); `--checkpoint-dir` overrides the root. Rerunning the same selection resumes
-an interrupted run without invoking the agent again; a different selection is refused until the
-unfinished one is resumed or its directory is removed.
+a run left open (interrupted under `--on-interrupt resume`, or stopped before it could close)
+without invoking the agent again; a different selection is refused until the unfinished one is
+resumed or its directory is removed.
 
-`--on-interrupt <resume|cancel>` chooses what Ctrl+C or `SIGTERM` does with a one-shot run.
-`resume`, the default, leaves the run open for the same command to resume, and prints
-`Interrupted. The run stays open; run the same command again to resume it.` `cancel`, the default
-when the `CI` environment variable is set to anything but an empty string, `0` or `false` (GitHub
-Actions, GitLab and most CI services set it), closes the run instead, since nothing in CI runs the
-command again: a job cancelled by a newer push would otherwise leave its run in progress. From the
-first interrupt, while the agents stop, the CLI lets cases that already answered save their
-outcomes, cancels each case whose attempt is still started (sealing its world first if it is still
-open; the case's trace evidence is omitted), gives each case that never started a cancelled
-attempt, and finishes the run. It prints
+`--on-interrupt <cancel|resume>` chooses what Ctrl+C or `SIGTERM` does with a one-shot run, in CI
+and elsewhere alike. `cancel`, the default, closes the run with the outcomes it has. The first
+interrupt stops new cases from starting and prints
+`Cancelling unfinished cases and closing the run; press Ctrl+C again to force.` While the agents
+stop, the CLI lets cases that already answered save their outcomes, cancels each case whose attempt
+is still started (sealing its world first if it is still open; the case's trace evidence is
+omitted), gives each case that never started a cancelled attempt, and finishes the run. It prints
 `Interrupted. Cancelled 2 unfinished cases and closed the run: <run URL>` and exits 130; the same
 command then starts a new run. Every request ends 6 seconds after the first interrupt, inside the
 7.5 seconds GitHub Actions allows before `SIGTERM`; when Hue refuses or does not answer in time,
-the run stays open and the `resume` line is printed. A second interrupt still kills the agents at
-once, and gives a close underway up to 2 more seconds. `--worker` takes no `--on-interrupt`.
+the run stays open and the `resume` line below is printed. `resume` is the opt-in that leaves the
+run open for the same command to resume in the same directory, and prints
+`Interrupted. The run stays open; run the same command again in this directory to resume it.`
+A second interrupt kills the agents at once, gives a close underway up to 2 more seconds and exits
+130, printing the same lines. An interrupt while the CLI waits for Hue's checks leaves the finished
+run as it is and prints its link; one before the run exists prints `Interrupted.` The command
+itself is never echoed. `--worker` takes no `--on-interrupt`.
 
 Exit codes: `0` every case passed the evaluators that apply to it (advisory ones never count),
 `1` a case failed, errored (including one no pinned evaluator applies to or decides), was skipped,
