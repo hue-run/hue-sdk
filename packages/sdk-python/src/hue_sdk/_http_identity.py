@@ -175,6 +175,24 @@ def _resource_name_attributes(
     return copied
 
 
+def safe_uri_attributes(attributes: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    """Sanitize URI fields of an event, link or log record; a value that fails is omitted."""
+    attributes = attributes or {}
+    if not any(key in attributes for key in _URI_KEYS):
+        return attributes
+    copied = dict(attributes)
+    copied.pop("url.query", None)
+    for key in (*_URL_KEYS, *_PATH_KEYS):
+        if key not in copied:
+            continue
+        try:
+            raw = copied[key]
+            copied[key] = sanitize_http_url(raw) if key in _URL_KEYS else _path_answer(raw, None)[1]
+        except Exception:
+            del copied[key]
+    return copied
+
+
 def safe_http_resource(
     resource: Resource | None, redact: Callable[[str, str], str | None] | None = None
 ) -> Resource | None:

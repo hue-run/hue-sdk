@@ -30,6 +30,7 @@ from ._http_identity import (
     _resource_name_attributes,
     safe_http_resource,
     safe_http_span,
+    safe_uri_attributes,
 )
 from ._inline_files import (
     INLINE_FILE_TEXT_PER_RECORD,
@@ -725,7 +726,9 @@ class _SpanSnapshot(ReadableSpan):
             lambda event: Event(
                 budget.value(event.name),
                 budget.attributes(
-                    event.attributes, event.dropped_attributes, f"event:{event.name}:"
+                    safe_uri_attributes(event.attributes),
+                    event.dropped_attributes,
+                    f"event:{event.name}:",
                 ),
                 event.timestamp,
             ),
@@ -734,7 +737,9 @@ class _SpanSnapshot(ReadableSpan):
             span.links,
             lambda link: Link(
                 link.context,
-                budget.attributes(link.attributes, link.dropped_attributes, "link:"),
+                budget.attributes(
+                    safe_uri_attributes(link.attributes), link.dropped_attributes, "link:"
+                ),
             ),
         )
         # Every cut of the record, its events', links' and resource's included, is listed on its
@@ -935,7 +940,9 @@ def snapshot_log(
         resource = budget.resource(safe_http_resource(log_record.resource, http_redactor))
         record.attributes = budget.listed(
             budget.attributes(
-                _resource_name_attributes(record.attributes or {}, http_redactor),
+                safe_uri_attributes(
+                    _resource_name_attributes(record.attributes or {}, http_redactor)
+                ),
                 log_record.dropped_attributes,
                 own=holding is not None,
             )
