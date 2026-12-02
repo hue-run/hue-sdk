@@ -1301,8 +1301,9 @@ function compareRates(current: RepeatedCase[], baseline: RepeatedCase[]): RateCo
   for (const externalKey of new Set([...after.keys(), ...before.keys()])) {
     const previous = before.get(externalKey);
     const next = after.get(externalKey);
+    // The sign of the change in rate, cross-multiplied (both totals are at least 1).
     const delta =
-      previous && next ? next.passes / next.total - previous.passes / previous.total : 0;
+      previous && next ? next.passes * previous.total - previous.passes * next.total : 0;
     const change = delta > 0 ? "improved" : delta < 0 ? "regressed" : "unchanged";
     comparison[
       change === "improved" ? "improvements" : change === "regressed" ? "regressions" : "unchanged"
