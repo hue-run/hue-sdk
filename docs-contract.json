@@ -47,7 +47,7 @@
       "App-launched local agents",
       "Scorer forward compatibility"
     ],
-    "sha256": "sha256:7c025516e9ce5261935d410c821dd948047f5dddde4c6c2dfa9a3b5fcaa4806a",
+    "sha256": "sha256:87e9652a0a7f25a14e88b4d60793b8b399dc535f3f588d61303adef52c945a5b",
     "source": "COMPATIBILITY.md"
   },
   "packages": {
@@ -133,6 +133,7 @@
             "MediaResolveFailure",
             "OutcomeSerializationError",
             "ResolvedMedia",
+            "RunnerExecution",
             "RunnerReport",
             "Score",
             "ScoreContext",
@@ -224,7 +225,7 @@
         }
       },
       "name": "hue-run",
-      "version": "0.15.1"
+      "version": "0.16.0"
     },
     "typescript": {
       "bins": {
@@ -786,7 +787,7 @@
       "version": "0.8.28"
     },
     "name": "hue",
-    "sha256": "sha256:e9c0b78f6ac868c0ce6760e5d8d6016c0b14a5cbe257cb3d3f257b03580a2cd4",
+    "sha256": "sha256:b12033757bc02662de6e322453f07f0398539cb53ba251ec35d0df9c0937f58c",
     "source": "skills/hue/SKILL.md"
   }
 }

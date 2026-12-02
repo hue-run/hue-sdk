@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, TypedDict
 
@@ -98,6 +98,10 @@ class TargetContext:
     item: dict[str, Any]
     span: HueSpan
     files: tuple[LocalFile, ...] = ()
+    #: Which run of the case this is, 1 to ``repetitions``.
+    repetition: int = 1
+    #: How many times the experiment runs each case; 1 unless it was created with repetitions.
+    repetitions: int = 1
 
 
 @dataclass(frozen=True)
@@ -111,8 +115,20 @@ class TraceEvidence:
 
 
 @dataclass(frozen=True)
+class RunnerExecution:
+    """One completed execution of a run: the case, which repetition of it, and its subject."""
+
+    case_id: str
+    repetition: int
+    execution_id: str
+    subject_id: str
+
+
+@dataclass(frozen=True)
 class RunnerReport:
     run_id: str
     subject_ids: list[str]
     result_ids: list[str]
     deferred_scorer_version_ids: list[str]
+    #: Every completed execution, a case's repetitions each their own, in completion order.
+    executions: list[RunnerExecution] = field(default_factory=list)
