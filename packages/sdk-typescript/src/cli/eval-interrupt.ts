@@ -37,8 +37,9 @@ export function closedMessage({ url, cancelled }: ClosedRun): string {
 }
 
 /**
- * `--on-interrupt cancel`, the default: closes an interrupted one-shot run instead of leaving it
- * open for the same command to resume. It starts at the first interrupt, while the agents stop, and waits up
+ * Tracks a one-shot run for what an interrupt prints, under either policy, and under
+ * `--on-interrupt cancel`, the default, closes it instead of leaving it open for the same command
+ * to resume. It starts at the first interrupt, while the agents stop, and waits up
  * to two seconds for the runner to save what it holds. It then cancels every case whose latest
  * attempt is still started (sealing its world first if still open) and every case that
  * never started, waits for the outcomes of agents that answered, and finishes the run. Every
@@ -47,6 +48,7 @@ export function closedMessage({ url, cancelled }: ClosedRun): string {
  */
 export class RunCloser {
   readonly #connection: { apiKey: string; baseUrl: string };
+  readonly #policy: "cancel" | "resume";
   readonly #agents = new Map<string, Agent>();
   /** The open world of each execution that has one. */
   readonly #worlds = new Map<string, string>();
@@ -60,13 +62,15 @@ export class RunCloser {
   #closing: Promise<ClosedRun | undefined> | undefined;
   #wake: (() => void) | undefined;
 
-  constructor(connection: { apiKey: string; baseUrl: string }) {
+  constructor(connection: { apiKey: string; baseUrl: string }, policy: "cancel" | "resume") {
     this.#connection = connection;
+    this.#policy = policy;
   }
 
-  /** Whether an interrupt now closes the run: it exists and the runner has not returned. */
+  /** Whether an interrupt now closes the run: the policy is `cancel`, the run exists and the
+   * runner has not returned. */
   get closes(): boolean {
-    return this.#run !== undefined && !this.#settled;
+    return this.#policy === "cancel" && this.#run !== undefined && !this.#settled;
   }
 
   /** Whether a run exists that the runner has not finished itself: one an interrupt leaves open
@@ -140,7 +144,8 @@ export class RunCloser {
   }
 
   #begin(): void {
-    if (this.#closing || this.#settled || !this.#run || this.#interruptedAt === undefined) return;
+    if (this.#policy !== "cancel" || this.#closing || this.#settled) return;
+    if (!this.#run || this.#interruptedAt === undefined) return;
     this.#closing = this.#close(this.#run, this.#interruptedAt).catch(() => undefined);
   }
 

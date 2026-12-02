@@ -1456,8 +1456,9 @@ the run stays open and the `resume` line below is printed. `resume` is the opt-i
 run open for the same command to resume in the same directory, and prints
 `Interrupted. The run stays open; run the same command again in this directory to resume it.`
 A second interrupt kills the agents at once, gives a close underway up to 2 more seconds and exits
-130. An interrupt after the run finished, while the CLI waits for Hue's checks, prints
-`Interrupted.` The command itself is never echoed. `--worker` takes no `--on-interrupt`.
+130, printing the same lines. An interrupt while the CLI waits for Hue's checks leaves the finished
+run as it is and prints its link; one before the run exists prints `Interrupted.` The command
+itself is never echoed. `--worker` takes no `--on-interrupt`.
 
 Exit codes: `0` every case passed the evaluators that apply to it (advisory ones never count),
 `1` a case failed, errored (including one no pinned evaluator applies to or decides), was skipped,

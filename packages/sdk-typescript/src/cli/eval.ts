@@ -74,7 +74,7 @@ import {
 import type { JsonValue } from "../types.js";
 import { DEFAULT_ENV_FILE, envFileArgument, envFileOptions } from "./env-file.js";
 import { runCiEvalCommand, type ExecuteCiRun } from "./eval-ci.js";
-import { closedMessage, RunCloser } from "./eval-interrupt.js";
+import { closedMessage, RunCloser, type ClosedRun } from "./eval-interrupt.js";
 import { caseRates, rate, type TrialCaseState } from "./eval-reports.js";
 import {
   driveTurns,
@@ -3178,14 +3178,24 @@ export async function runEvalCommand(argv: string[]): Promise<number> {
   const secrets: string[] = [];
   const controller = new AbortController();
   let firstInterrupt = 0;
-  /** Under `--on-interrupt cancel`, the default, closes the one-shot run the first interrupt stops. */
+  /** Tracks the one-shot run for what an interrupt prints and, under `--on-interrupt cancel`, the
+   * default, closes the run the first interrupt stops. */
   let closer: RunCloser | undefined;
   let forcedAt: number | undefined;
   let reported = false;
-  let onInterrupt: "resume" | "cancel" | undefined;
   let hue: HueClient | undefined;
   let json = false;
   let worker = false;
+  /** What an interrupt prints once the runner and any close have stopped: the closed run, a run
+   * left open, or no run at all (none created yet, or one the runner finished itself). */
+  const interruptedMessage = (closed: ClosedRun | undefined) =>
+    worker
+      ? "Interrupted.\n"
+      : closed
+        ? closedMessage(closed)
+        : closer?.open
+          ? OPEN_RUN_MESSAGE
+          : "Interrupted.\n";
   // The first interrupt stops the agents within their grace; a repeated one kills their process
   // groups at once and exits, so no agent is left running with its world token. `npm run` and
   // `npx` forward the terminal's SIGINT a moment after the terminal delivers it, so a repeat
@@ -3214,13 +3224,11 @@ export async function runEvalCommand(argv: string[]): Promise<number> {
     // A close underway gets at most two seconds more; the agents are already stopped.
     const closing = closer?.force();
     if (!closing) {
-      process.stderr.write(
-        !reported && !worker && onInterrupt === "resume" ? OPEN_RUN_MESSAGE : "Interrupted.\n",
-      );
+      process.stderr.write(reported ? "Interrupted.\n" : interruptedMessage(undefined));
       process.exit(130);
     }
     void closing.then((closed) => {
-      process.stderr.write(closed && !reported ? closedMessage(closed) : "Interrupted.\n");
+      process.stderr.write(reported ? "Interrupted.\n" : interruptedMessage(closed));
       process.exit(130);
     });
   };
@@ -3245,7 +3253,7 @@ export async function runEvalCommand(argv: string[]): Promise<number> {
         "--repeat applies to one-shot runs; Hue sets a launched run's repetitions",
       );
     repeatOptions(values);
-    onInterrupt = interruptPolicy(values["on-interrupt"]);
+    const onInterrupt = interruptPolicy(values["on-interrupt"]);
     const turns = turnsMode(values.turns);
     json = values.json;
     const output: Output = {
@@ -3356,26 +3364,14 @@ export async function runEvalCommand(argv: string[]): Promise<number> {
     });
     if (values.worker)
       return await runWorker(values, connection, agents, agent, hue, output, controller.signal);
-    if (onInterrupt === "cancel") {
-      closer = new RunCloser(connection);
-      if (controller.signal.aborted) closer.interrupt();
-    }
+    closer = new RunCloser(connection, onInterrupt);
+    if (controller.signal.aborted) closer.interrupt();
     return await runOnce(values, connection, agents, agent, hue, output, controller.signal, closer);
   } catch (error) {
     if (controller.signal.aborted || error instanceof TargetCancelledError) {
       const closed = await closer?.closing;
       reported = true;
-      process.stderr.write(
-        // No run is left open when none was created yet or the runner finished it (an interrupt
-        // while waiting for Hue's checks); without a closer (`resume`) that is not known.
-        worker
-          ? "Interrupted.\n"
-          : closed
-            ? closedMessage(closed)
-            : !closer || closer.open
-              ? OPEN_RUN_MESSAGE
-              : "Interrupted.\n",
-      );
+      process.stderr.write(interruptedMessage(closed));
       return 130;
     }
     if (error instanceof UsageError) {

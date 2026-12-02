@@ -45,9 +45,9 @@ refuses to publish a version without a matching entry below.
 - An interrupt that leaves a one-shot run open (under `--on-interrupt resume`, or when Hue refuses
   or does not answer the close in time) prints
   `Interrupted. The run stays open; run the same command again in this directory to resume it.`
-  A second Ctrl+C under `resume` prints the same line instead of `Interrupted.` An interrupt after
-  the run finished, while the CLI waits for Hue's checks, prints only `Interrupted.` The command
-  itself is never echoed.
+  A second Ctrl+C prints the same line when the run stays open, under `resume` or while Hue has not
+  answered the close, instead of `Interrupted.` An interrupt before the run exists, or after the
+  runner finished it, never claims a run stays open. The command itself is never echoed.
 
 ### [0.30.2] - 2026-11-13
 

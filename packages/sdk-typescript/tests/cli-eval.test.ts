@@ -2439,9 +2439,9 @@ describe("hue eval", () => {
   );
 
   test(
-    "by default an interrupt cancels the unfinished case, finishes the run and names it",
+    "a second interrupt while Hue has not answered the close says the run stays open",
     async () => {
-      const f = hueStandIn();
+      const f = hueStandIn({ cancelFault: "hang" });
       const cwd = await workspace();
       const survivor = join(cwd, "survivor.txt");
       try {
@@ -2450,8 +2450,7 @@ describe("hue eval", () => {
             "--scenario",
             "Refund flow",
             "--command",
-            // Secrets a command can carry inline: the CLI never echoes the command.
-            `HUE_TEST_KEY=${key} OTHER_SECRET=inline-secret-canary ${process.execPath} agent-once.mjs`,
+            `${process.execPath} agent-once.mjs`,
             "--origin",
             f.baseUrl,
             "--wait",
@@ -2460,9 +2459,93 @@ describe("hue eval", () => {
           {
             cwd,
             env: { HUE_TEST_SURVIVOR: survivor },
-            interruptAfter: { file: survivor, times: 1 },
+            interruptAfter: { file: survivor, times: 2, gapMillis: 300 },
           },
         );
+        expect(result.status).toBe(130);
+        expect(result.stderr).toContain(CLOSING_LINE);
+        expect(result.stderr).toContain(OPEN_RUN_LINE);
+        expect(closedRun(f, result).finished).toBeNull();
+      } finally {
+        f.stop();
+        await rm(cwd, { recursive: true, force: true });
+      }
+    },
+    SPAWN_TIMEOUT,
+  );
+
+  for (const policy of [undefined, "resume"] as const)
+    test(
+      `a forced exit before the run exists${policy ? ` under --on-interrupt ${policy}` : ""} says only Interrupted`,
+      async () => {
+        const f = hueStandIn();
+        const cwd = await workspace();
+        const survivor = join(cwd, "survivor.txt");
+        // An adapter whose loading outlasts both signals: no run is created.
+        await writeFile(
+          join(cwd, "slow-agent.mjs"),
+          `import { writeFileSync } from "node:fs";
+writeFileSync(process.env.HUE_TEST_SURVIVOR, "loading");
+await new Promise((resolve) => setTimeout(resolve, 5000));
+export default async function () {
+  return { answer: "saved" };
+}
+`,
+        );
+        try {
+          const result = await hue(
+            [
+              "--scenario",
+              "Refund flow",
+              "./slow-agent.mjs",
+              "--origin",
+              f.baseUrl,
+              "--wait",
+              "0",
+              ...(policy ? ["--on-interrupt", policy] : []),
+            ],
+            {
+              cwd,
+              env: { HUE_TEST_SURVIVOR: survivor },
+              interruptAfter: { file: survivor, times: 2 },
+            },
+          );
+          expect(result.status).toBe(130);
+          expect(result.stderr).toContain("Interrupted.\n");
+          expect(result.stderr).not.toContain("stays open");
+          expect(result.stderr).not.toContain("Cancelling");
+          expect(f.calls.experiments).toHaveLength(0);
+        } finally {
+          f.stop();
+          await rm(cwd, { recursive: true, force: true });
+        }
+      },
+      SPAWN_TIMEOUT,
+    );
+
+  test(
+    "by default an interrupt cancels the unfinished case, finishes the run and names it",
+    async () => {
+      const f = hueStandIn();
+      const cwd = await workspace();
+      const survivor = join(cwd, "survivor.txt");
+      // Secrets a command can carry inline: the CLI never echoes the command.
+      const args = [
+        "--scenario",
+        "Refund flow",
+        "--command",
+        `${process.execPath} agent-once.mjs --api-key ${key} --note inline-secret-canary`,
+        "--origin",
+        f.baseUrl,
+        "--wait",
+        "0",
+      ];
+      try {
+        const result = await hue(args, {
+          cwd,
+          env: { HUE_TEST_SURVIVOR: survivor },
+          interruptAfter: { file: survivor, times: 1 },
+        });
         expect(result.status).toBe(130);
         const { runUrl, finishes, finished } = closedRun(f, result);
         expect(result.stderr).toContain(CLOSING_LINE);
@@ -2476,23 +2559,11 @@ describe("hue eval", () => {
         expect(finishes).toHaveLength(1);
         expect(finished).not.toBeNull();
         expect(result.stdout + result.stderr).not.toContain("inline-secret-canary");
-        expect(result.stdout + result.stderr).not.toContain("HUE_TEST_KEY");
         expectNoSecrets(result);
 
-        // The run is closed: the same command starts a new run instead of resuming it.
-        const again = await hue(
-          [
-            "--scenario",
-            "Refund flow",
-            "--command",
-            `${process.execPath} agent-once.mjs`,
-            "--origin",
-            f.baseUrl,
-            "--wait",
-            "0",
-          ],
-          { cwd, env: { HUE_TEST_SURVIVOR: survivor } },
-        );
+        // The run is closed and its checkpoint attempt completed: the identical command, in the
+        // same directory, starts a new run instead of resuming the closed one.
+        const again = await hue(args, { cwd, env: { HUE_TEST_SURVIVOR: survivor } });
         expect(again.status).toBe(0);
         expect(f.calls.experiments).toHaveLength(2);
       } finally {
@@ -2810,7 +2881,7 @@ describe("hue eval", () => {
 
   for (const fault of ["hang", "fail"] as const)
     test(
-      `in CI a Hue that ${fault === "hang" ? "never answers" : "refuses"} the cancellation leaves the run open and the exit within its bound`,
+      `a Hue that ${fault === "hang" ? "never answers" : "refuses"} the cancellation leaves the run open and the exit within its bound`,
       async () => {
         const f = hueStandIn({ cancelFault: fault });
         const cwd = await workspace();
@@ -2829,7 +2900,7 @@ describe("hue eval", () => {
             ],
             {
               cwd,
-              env: { CI: "true", HUE_TEST_SURVIVOR: survivor },
+              env: { HUE_TEST_SURVIVOR: survivor },
               interruptAfter: { file: survivor, times: 1 },
             },
           );
@@ -3052,7 +3123,10 @@ describe("hue eval", () => {
         expect(result.status).toBe(130);
         expectNoSecrets(result);
         expect(result.stderr).toContain("Interrupted.");
-        // The run finished before the wait: nothing is closed or left open.
+        // The run finished before the wait: it is neither closed again nor said to stay open.
+        expect(result.stderr).toContain(
+          "Interrupted. The cases already finished and Hue is still checking them; open",
+        );
         expect(result.stderr).not.toContain("stays open");
         expect(result.stderr).not.toContain("Cancelling");
         expect(result.stdout).not.toContain("case passed");
