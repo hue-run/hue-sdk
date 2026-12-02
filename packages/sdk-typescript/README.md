@@ -925,7 +925,10 @@ resource IDs keep their spelling. For a borrowed span, Hue sanitizes its export 
 URL, legacy URL aliases and HTTP URL-valued span attribute `resource.name`. Custom resource
 labels remain unchanged. For unmatched CLIENT spans, Hue scrubs HTTP URLs in names and
 sanitizes URI aliases already present. Those aliases are filtered before and after redaction
-within their stored lengths; missing attributes remain absent. Other exporters keep the
+within their stored lengths; missing attributes remain absent. Span event, span link, log
+record, scope and resource attributes get the same treatment on any span: `url.query` is
+dropped, and a `url.full`, `http.url`, `http.target` or `url.path` that is not an HTTP URL or
+path is omitted. Other exporters keep the
 application's existing naming and URL policy. Live HTTP placeholders use the same sanitization.
 
 HTTP URL redaction runs in both content modes. The canonical hooks are `attributes.url.full`
