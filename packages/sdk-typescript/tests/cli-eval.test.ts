@@ -312,6 +312,7 @@ function hueStandIn(
         const body = createEvalInvocationInput.parse(raw);
         creationRequests.push(body);
         const repetitions = body.repetitions ?? 1;
+        // The invocation's one case, once per repetition.
         if (repetitions > (options.maxExecutions ?? 5000))
           return Response.json(
             { error: "Cases × repetitions exceeds 5,000 executions" },
