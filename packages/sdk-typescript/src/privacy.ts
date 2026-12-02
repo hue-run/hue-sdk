@@ -369,10 +369,49 @@ export function isStructuredBody(body: unknown): boolean {
   return body !== null && typeof body === "object" && !(body instanceof Uint8Array);
 }
 
+/** A record's URL fields, each with its recorded length, which its scrubbed form never exceeds. */
+function urlFields(values: Record<string, unknown>): Map<string, number> {
+  const fields = new Map<string, number>();
+  for (const key of ["url.full", "http.url", "http.target", "url.path"]) {
+    const value = values[key];
+    if (value !== undefined) fields.set(key, typeof value === "string" ? value.length : 0);
+  }
+  const resource = values["resource.name"];
+  if (typeof resource === "string" && /^https?:/i.test(resource))
+    fields.set("resource.name", resource.length);
+  return fields;
+}
+
+/** A URL field without credentials, query or fragment; undefined when it is no HTTP URL (an
+ * array included) or its scrubbed form outgrows `cap`. */
+function scrubbedUrl(key: string, value: unknown, cap: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  try {
+    const path = key === "http.target" || key === "url.path";
+    const parsed = scrubHttpUrl(path ? new URL(value, "http://http-capture.invalid") : value);
+    const safe = path ? parsed.pathname : parsed.href;
+    return safe.length <= cap ? safe : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function scrubUrlFields(values: Record<string, unknown>, fields: ReadonlyMap<string, number>) {
+  for (const [key, cap] of fields) {
+    const value = values[key];
+    if (value === undefined) continue;
+    const safe = scrubbedUrl(key, value, cap);
+    if (safe === undefined) delete values[key];
+    else values[key] = safe;
+  }
+}
+
 /**
  * A record's attributes through the redactor. `listPrefix` is how a cut value of these
  * attributes is listed under the record's `hue.truncated`: the key alone for the record's own
  * attributes, `event:<name>:<key>` for an event's, as Hue's receiver lists the values it cuts.
+ * Every map but a span's own (which {@link redactSpan} scrubs by its HTTP identity) drops
+ * `url.query` and exports its URL fields scrubbed, before and after the redactor.
  */
 function attributes<T extends Record<string, unknown>>(
   source: T,
@@ -382,11 +421,18 @@ function attributes<T extends Record<string, unknown>>(
   listPrefix = "",
   own: boolean | "log" = false,
 ): T {
+  const urls = own === true ? undefined : urlFields(source);
   // Metadata-only export summarizes the tool definitions it removes by name and digest.
   const summarized = options.captureContent ? source : withToolCatalogSummary(source);
-  return Object.fromEntries(
+  const result = Object.fromEntries(
     Object.entries(summarized).flatMap(([key, value]) => {
       if (!options.captureContent && isContentKey(key)) return [];
+      if (urls && key === "url.query") return [];
+      const cap = urls?.get(key);
+      if (cap !== undefined) {
+        value = scrubbedUrl(key, value, cap);
+        if (value === undefined) return [];
+      }
       // The Span API admits no object attributes. Restore our explicitly cut HTTP marker as
       // OTLP's structured placeholder, so a reader cannot mistake its JSON text for app data.
       if (
@@ -446,6 +492,9 @@ function attributes<T extends Record<string, unknown>>(
       ];
     }),
   ) as T;
+  // The redactor may answer with a URL of its own.
+  if (urls) scrubUrlFields(result, urls);
+  return result;
 }
 
 /** The record's attributes with the keys the redaction cut listed under `hue.truncated`, merged
@@ -524,7 +573,7 @@ export function redactSpan(
   };
   // A provider can clip URL attributes before correlation. Sanitize only the surviving copy;
   // never reconstruct identity or grow a replacement beyond the provider-accepted value.
-  const unmatchedUris = new Map<string, number>();
+  let unmatchedUris = new Map<string, number>();
   if (span.kind === SpanKind.CLIENT && !limits.httpIdentity) {
     const http =
       typeof source["http.request.method"] === "string" ||
@@ -533,31 +582,11 @@ export function redactSpan(
         (key) => typeof source[key] === "string" && /^https?:/i.test(source[key]),
       );
     if (http) {
-      for (const key of ["url.full", "http.url", "http.target", "url.path", "resource.name"])
-        if (
-          typeof source[key] === "string" &&
-          (key !== "resource.name" || /^https?:/i.test(source[key]))
-        )
-          unmatchedUris.set(key, source[key].length);
+      unmatchedUris = urlFields(source);
       delete source["url.query"];
     }
   }
-  const scrubUnmatchedUris = (values: Attributes): void => {
-    for (const [key, cap] of unmatchedUris) {
-      const value = values[key];
-      if (typeof value !== "string") continue;
-      try {
-        const path = key === "http.target" || key === "url.path";
-        const parsed = scrubHttpUrl(path ? new URL(value, "http://http-capture.invalid") : value);
-        const safe = path ? parsed.pathname : parsed.href;
-        if (safe.length <= cap) values[key] = safe;
-        else delete values[key];
-      } catch {
-        delete values[key];
-      }
-    }
-  };
-  scrubUnmatchedUris(source);
+  scrubUrlFields(source, unmatchedUris);
   if (limits.httpIdentity) {
     const { contentCuts, attributeValueLengthLimit } = limits.httpIdentity;
     const keys: string[] = [];
@@ -698,7 +727,7 @@ export function redactSpan(
     attributes(source, options, "attributes", budget, "", true),
     budget,
   );
-  scrubUnmatchedUris(redactedAttributes);
+  scrubUrlFields(redactedAttributes, unmatchedUris);
   Object.assign(redactedAttributes, httpUrls);
   if (limits.httpIdentity) {
     const { attributeValueLengthLimit, attributeCountLimit, contentCuts } = limits.httpIdentity;
