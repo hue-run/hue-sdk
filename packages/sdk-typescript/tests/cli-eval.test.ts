@@ -96,6 +96,8 @@ function hueStandIn(
     slowCapabilityMs?: number;
     /** Repetitions whose completion the outcome evaluator fails. */
     failRepetitions?: number[];
+    /** Repetitions whose evaluator never records a result, as when the execution failed first. */
+    unscoredRepetitions?: number[];
     /** Refuse a run with `repetitions`, as a deployment that predates them does (HTTP 400). */
     refuseRepetitions?: boolean;
   } = {},
@@ -104,6 +106,7 @@ function hueStandIn(
     verdict: options.verdict ?? "pass",
     deferredPolls: options.deferredPolls ?? 0,
     failRepetitions: options.failRepetitions ?? [],
+    unscoredRepetitions: options.unscoredRepetitions ?? [],
   };
   const projectId = options.projectId ?? randomUUID();
   const environmentId = randomUUID();
@@ -842,7 +845,11 @@ function hueStandIn(
           verdict === "fail" ||
           state.failRepetitions.includes(execution.repetition ?? 1) ||
           (!options.ignoreExecutionState && body.state !== "succeeded");
-        if (verdict !== "none" && !options.ciBuiltin)
+        if (
+          verdict !== "none" &&
+          !options.ciBuiltin &&
+          !state.unscoredRepetitions.includes(execution.repetition ?? 1)
+        )
           results.get(experiment.evaluation.id)!.push({
             id: randomUUID(),
             runId: experiment.evaluation.id,
@@ -3935,6 +3942,19 @@ describe("hue eval --repeat", () => {
         const single = await hue(runArgs(f, cwd, "--baseline", baselineId), { cwd });
         expect(single.status).toBe(1);
         expect(single.stdout).toContain("  refund: 1/2 -> 0/1 (regressed)");
+        // A repetition without a verdict is not a failure: 2/2 against 1 of 1 decided is
+        // unchanged, as Hue compares them.
+        f.state.failRepetitions = [];
+        const passing = await hue(runArgs(f, cwd, "--repeat", "2", "--json"), { cwd });
+        const passingId = (JSON.parse(passing.stdout) as { experimentId: string }).experimentId;
+        f.state.unscoredRepetitions = [2];
+        const unscored = await hue(runArgs(f, cwd, "--repeat", "2", "--baseline", passingId), {
+          cwd,
+        });
+        expect(unscored.stdout).toContain(
+          `Baseline ${passingId}: 0 improved, 0 regressed, 1 unchanged`,
+        );
+        expect(unscored.stdout).not.toContain("(regressed)");
       } finally {
         f.stop();
         await rm(cwd, { recursive: true, force: true });
