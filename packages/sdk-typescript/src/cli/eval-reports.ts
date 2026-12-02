@@ -18,10 +18,12 @@ type Verdict = EvalGateReceipt["verdict"];
 /** A case's outcome in one trial or repetition; `undecided` covers missing, pending, errored and
  * inconclusive. */
 export type TrialCaseState = "passed" | "failed" | "undecided";
-/** The CLI's gate over several trials, each an ordinary server-receipted run. */
+/** The CLI's gate over several trials: one server-receipted run whose cases each ran once per
+ * trial, as its repetitions. */
 export interface TrialGate {
   kind: "trials";
   verdict: Verdict;
+  /** The run's repetitions. */
   trials: number;
   minPassRate: number;
   /** Passes over scored trials across every case, or null when nothing was scored. */
@@ -47,7 +49,8 @@ export interface EvalReport {
   verdict: Verdict | null;
   /** The server receipt, or with more than one trial the CLI's {@link TrialGate}. */
   receipt: EvalInvocation["receipt"] | TrialGate;
-  /** Present only with more than one trial: each run and its server receipt. */
+  /** Present only with more than one trial: each trial's verdict, with the run and its server
+   * receipt narrowed to that trial's results. */
   trials?: {
     trial: number;
     invocationId: string;
@@ -107,14 +110,16 @@ export function caseRates(states: TrialCaseState[], minPassRate: number) {
   };
 }
 
-/** Reads one case's outcome from a trial's receipt evidence. A passing receipt passes every case;
- * in a failing one a case fails on a failing metric or threshold and passes only when every
- * applicable result is scored and meets them. */
-function caseOutcome(invocation: EvalInvocation, caseId: string): TrialCaseState {
+/** Reads one case's outcome in one trial (the run's repetition) from the receipt's evidence. A
+ * passing receipt passes every case. Otherwise the case fails on a failing metric or threshold and
+ * passes only when every applicable result is scored and meets them. */
+function caseOutcome(invocation: EvalInvocation, caseId: string, trial: number): TrialCaseState {
   const receipt = invocation.receipt;
   if (receipt?.verdict === "pass") return "passed";
-  if (receipt?.verdict !== "fail") return "undecided";
-  const rows = receipt.results.filter((row) => row.caseId === caseId);
+  if (!receipt) return "undecided";
+  const rows = receipt.results.filter(
+    (row) => row.caseId === caseId && (row.repetition ?? 1) === trial,
+  );
   const pinned =
     invocation.manifest.cases.find((item) => item.caseId === caseId)?.evaluatorVersionIds ?? [];
   let failed = false;
@@ -140,40 +145,37 @@ function caseOutcome(invocation: EvalInvocation, caseId: string): TrialCaseState
   return failed ? "failed" : undecided ? "undecided" : "passed";
 }
 
-/** One trial's run and server receipt, as `results.json` lists it. */
-export const trialRun = (
-  invocation: EvalInvocation,
-  index: number,
-): NonNullable<EvalReport["trials"]>[number] => ({
-  trial: index + 1,
-  invocationId: invocation.id,
-  runId: invocation.runId,
-  runUrl: invocation.runUrl,
-  verdict: invocation.receipt?.verdict ?? null,
-  receipt: invocation.receipt,
-});
+/** One trial's verdict from its cases' states: `pass` when every case passed. A trial with an
+ * undecided case takes the run's `cancelled`, `error` or `incomplete` verdict; otherwise a failed
+ * case fails it, and in a failing run a trial with only undecided cases is `incomplete`. */
+function trialVerdict(run: Verdict | null, states: TrialCaseState[]): Verdict | null {
+  if (run === null) return null;
+  if (run === "pass" || (states.length && states.every((state) => state === "passed")))
+    return "pass";
+  if (run !== "fail" && states.includes("undecided")) return run;
+  if (states.includes("failed")) return "fail";
+  return run === "fail" ? "incomplete" : run;
+}
 
-/** Gates several trials of one selection: each case must be decided in every trial and pass at
- * least `minPassRate` of them. A trial without a pass or fail receipt decides the verdict. */
-export function trialReport(invocations: EvalInvocation[], minPassRate: number): EvalReport {
-  const caseIds = [
-    ...new Set(invocations.flatMap((invocation) => invocation.manifest.cases.map((c) => c.caseId))),
-  ];
-  const cases = caseIds.map((caseId) => {
-    const states = invocations.map((invocation) => caseOutcome(invocation, caseId));
+/** Gates a run whose cases each ran once per trial, as its repetitions: each case must be decided
+ * in every trial and pass at least `minPassRate` of them. A receipt of `cancelled`, `error` or
+ * `incomplete` decides the verdict. */
+export function trialReport(invocation: EvalInvocation, minPassRate: number): EvalReport {
+  const trials = Array.from(
+    { length: invocation.manifest.repetitions ?? 1 },
+    (_, index) => index + 1,
+  );
+  const cases = invocation.manifest.cases.map(({ caseId }) => {
+    const states = trials.map((trial) => caseOutcome(invocation, caseId, trial));
     const { passes, scored, total, passRate, passed } = caseRates(states, minPassRate);
     return { caseId, passes, scored, trials: total, passRate, passed, states };
   });
+  const receipt = invocation.receipt;
   const reasons: string[] = [];
-  invocations.forEach((invocation, index) => {
-    if (
-      invocation.receipt?.verdict === "fail" &&
-      !cases.some((item) => item.states[index] === "failed")
-    )
-      reasons.push(`Trial ${index + 1} failed without a failing case result`);
-    if (invocation.receipt?.comparisons?.some((comparison) => !comparison.passed))
-      reasons.push(`Trial ${index + 1} failed a baseline comparison`);
-  });
+  if (receipt?.verdict === "fail" && !cases.some((item) => item.states.includes("failed")))
+    reasons.push("The run failed without a failing case result");
+  if (receipt?.comparisons?.some((comparison) => !comparison.passed))
+    reasons.push("The run failed a baseline comparison");
   for (const item of cases)
     if (!item.passed)
       reasons.push(
@@ -181,25 +183,37 @@ export function trialReport(invocations: EvalInvocation[], minPassRate: number):
           ? `Case ${item.caseId} has ${item.trials - item.scored} trial(s) without a pass or fail`
           : `Case ${item.caseId} passed ${item.passes} of ${item.trials} trials, below ${minPassRate}`,
       );
-  const verdicts = invocations.map((invocation) => invocation.receipt?.verdict ?? "incomplete");
-  const verdict =
-    (["cancelled", "error", "incomplete"] as const).find((value) => verdicts.includes(value)) ??
-    (reasons.length ? "fail" : "pass");
+  const run = receipt?.verdict ?? "incomplete";
+  const verdict = run === "pass" || run === "fail" ? (reasons.length ? "fail" : "pass") : run;
   const scored = cases.reduce((total, item) => total + item.scored, 0);
   const passes = cases.reduce((total, item) => total + item.passes, 0);
   return {
-    ...evalReport(),
+    ...evalReport(invocation),
     verdict,
     receipt: {
       kind: "trials",
       verdict,
-      trials: invocations.length,
+      trials: trials.length,
       minPassRate,
       passRate: rate(passes, scored),
       cases,
       reasons,
     },
-    trials: invocations.map(trialRun),
+    // Each trial lists the one run, its receipt narrowed to that trial's results.
+    trials: trials.map((trial, index) => ({
+      trial,
+      invocationId: invocation.id,
+      runId: invocation.runId,
+      runUrl: invocation.runUrl,
+      verdict: trialVerdict(
+        receipt?.verdict ?? null,
+        cases.map((item) => item.states[index]!),
+      ),
+      receipt: receipt && {
+        ...receipt,
+        results: receipt.results.filter((row) => (row.repetition ?? 1) === trial),
+      },
+    })),
     category: categoryOf(verdict),
     exitCode: verdict === "pass" ? 0 : 1,
   };
@@ -257,7 +271,7 @@ export async function writeEvalReports(
     ? `Trials: ${gate.trials}. Minimum pass rate: ${gate.minPassRate}. Overall pass rate: ${gate.passRate === null ? "none" : `${Math.round(gate.passRate * 100)}%`}.\n\n| Case | Passes | Gate |\n| --- | --- | --- |\n${cases.map((item) => `| ${markdown(item.caseId)} | ${passes(item)} | ${item.passed ? "pass" : "fail"} |`).join("\n")}\n\n`
     : "";
   const runList = runs.length
-    ? `${runs.map((run) => `- Trial ${run.trial}: ${markdown(run.verdict ?? "No gate receipt")}, ${markdown(run.runUrl)}`).join("\n")}\n\n`
+    ? `${runs.map((run) => `- Trial ${run.trial}: ${markdown(run.verdict ?? "No gate receipt")}`).join("\n")}\n\n`
     : "";
   const summary = `# Hue / Evals\n\n${markdown(report.verdict ?? "No gate receipt")} (${report.category})\n\n${trials}${runList}${report.runUrl ? `Run: ${markdown(report.runUrl)}\n\n` : ""}${details ? `${markdown(details)}\n\n` : ""}Exit code: ${report.exitCode}\n`;
   await mkdir(directory, { recursive: true, mode: 0o700 });

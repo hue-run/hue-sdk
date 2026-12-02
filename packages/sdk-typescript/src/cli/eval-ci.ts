@@ -5,7 +5,7 @@ import { dirname, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { parseArgs } from "node:util";
 import { z } from "zod/v4";
-import { EvaluationClient, HueApiError } from "../evals/client.js";
+import { EvaluationClient, HueApiError, HueRefusalError } from "../evals/client.js";
 import { CheckpointStore, checkpointPath } from "../evals/checkpoint.js";
 import { digest } from "../evals/json.js";
 import {
@@ -17,7 +17,7 @@ import {
   type CreateEvalInvocationInput,
 } from "../evals/invocations.js";
 import { UncertainExecutionError, TargetOutcomeUncertainError } from "../evals/runner.js";
-import { evalReport, trialReport, trialRun, writeEvalReports } from "./eval-reports.js";
+import { evalReport, trialReport, writeEvalReports } from "./eval-reports.js";
 import { DEFAULT_ENV_FILE, envFileArgument, envFileOptions } from "./env-file.js";
 
 const seconds = z.number().int().positive().max(2_147_483);
@@ -130,7 +130,7 @@ const USAGE = `Usage: hue eval --ci --config hue.eval.json --report-dir .hue/rep
 --deadline <sec>   Overall deadline (default: config or 900)
 --timeout <sec>    Agent timeout per case (default: config or 600)
 --wait <sec>       Scoring wait (default: config or 300)
---trials <n>       Runs of the same selection, 1 to 10 (default: config or 1)
+--trials <n>       Runs of each case in one run, 1 to 10 (default: config or 1)
 --min-pass-rate <r> Share of scored trials each case must pass, 0 to 1 (default: config or 1)
 --turns <mode>     Conversation cases: hue sends each scripted message as its own call,
                    runner makes one call with the whole case (default: config or hue)
@@ -157,7 +157,9 @@ async function settleInvocation(
     if (invocation.receipt || invocation.state !== "active") return invocation;
     const scoring = await client.getEvaluationRun(invocation.manifest.scoringRunId, signal);
     if (
-      (scoring.itemCount === invocation.manifest.cases.length &&
+      // One scoring item per (case, repetition) slot.
+      (scoring.itemCount ===
+        invocation.manifest.cases.length * (invocation.manifest.repetitions ?? 1) &&
         scoring.scores.pending === 0 &&
         !scoring.managedScoringActive) ||
       Date.now() >= deadline
@@ -181,6 +183,27 @@ async function settleInvocation(
   );
 }
 
+/** Hue refused to create an invocation with `repetitions`: a deployment that predates the field
+ * names it as unrecognized, and any deployment refuses more than 5,000 executions. Any other
+ * error passes through unchanged. */
+function trialsRefusal(error: unknown): unknown {
+  if (!(error instanceof HueRefusalError)) return error;
+  const [issue, ...others] = error.issues;
+  if (
+    error.status === 400 &&
+    error.reason === "Invalid request" &&
+    issue?.message === 'Unrecognized key: "repetitions"' &&
+    !issue.path.length &&
+    !others.length
+  )
+    return new ConfigurationError("This Hue server does not support --trials as one run");
+  if (error.status === 422 && error.reason === "Cases × repetitions exceeds 5,000 executions")
+    return new ConfigurationError(
+      "Cases × trials exceeds 5,000 executions; lower trials or select fewer cases",
+    );
+  return error;
+}
+
 function uncertainOutcome(error: unknown): boolean {
   return (
     error instanceof UncertainExecutionError ||
@@ -199,8 +222,6 @@ export async function runCiEvalCommand(argv: string[], execute: ExecuteCiRun): P
   let report = evalReport();
   let invocation: EvalInvocation | undefined;
   let baseline: EvalInvocation | undefined;
-  /** Finished trials when more than one runs, so error reports keep them. */
-  let finished: EvalInvocation[] | undefined;
   let client: EvaluationClient | undefined;
   let store: CheckpointStore | undefined;
   const controller = new AbortController();
@@ -214,7 +235,7 @@ export async function runCiEvalCommand(argv: string[], execute: ExecuteCiRun): P
   try {
     if (argv.includes("--repeat"))
       throw new ConfigurationError(
-        "--repeat applies to one-shot runs; with --ci, --trials runs the selection several times",
+        "--repeat applies to one-shot runs; with --ci, --trials runs each case several times",
       );
     let parsed;
     try {
@@ -352,7 +373,9 @@ export async function runCiEvalCommand(argv: string[], execute: ExecuteCiRun): P
           ...recoveryConfig,
           ...(!captureContent ? { captureContent } : {}),
           ...(!persistResultContent ? { persistResultContent } : {}),
-          ...(trials > 1 ? { trials } : {}),
+          // Trials run as one invocation's repetitions, apart from the separate invocations
+          // per trial that earlier releases checkpointed under `trials`.
+          ...(trials > 1 ? { repetitions: trials } : {}),
           // The default stays out of the identity, so rerunning a job after an upgrade
           // recovers its invocation instead of starting another one.
           ...(turns !== "hue" ? { turns } : {}),
@@ -369,118 +392,105 @@ export async function runCiEvalCommand(argv: string[], execute: ExecuteCiRun): P
         controller.abort(new Error("Deadline exceeded"));
       };
       const localScorers = config.localScorers.map((entry) => resolve(dirname(path), entry));
-      const done: EvalInvocation[] = [];
-      if (trials > 1) finished = done;
-      for (let trial = 1; trial <= trials; trial++) {
-        // A single trial keeps the checkpoint keys, idempotency key and name it always had.
-        const key = trials > 1 ? `-${trial}` : "";
-        const idempotencyKey =
-          ci.provider === "github"
-            ? `ci:${digest({ ...identity, projectId: project.id, ...(trials > 1 ? { trial } : {}) })}`
-            : randomUUID();
-        invocation = undefined;
-        baseline = undefined;
-        let request = await store.read<CreateEvalInvocationInput>(`request${key}`);
-        if (!request && ci.provider === "github") {
-          try {
-            invocation = await client.getEvalInvocationByKey(idempotencyKey);
-          } catch (error) {
-            if (!(error instanceof HueApiError) || error.status !== 404) throw error;
-          }
+      const idempotencyKey =
+        ci.provider === "github"
+          ? `ci:${digest({ ...identity, projectId: project.id })}`
+          : randomUUID();
+      let request = await store.read<CreateEvalInvocationInput | null>("request");
+      if (!request && ci.provider === "github") {
+        try {
+          invocation = await client.getEvalInvocationByKey(idempotencyKey);
+        } catch (error) {
+          if (!(error instanceof HueApiError) || error.status !== 404) throw error;
         }
-        if (!request && !invocation) {
-          // Later trials pin the eval set and evaluator versions the first trial froze.
-          const first = done[0]?.manifest;
-          const suffix = ` · trial ${trial}/${trials}`;
-          request = createEvalInvocationInput.parse(
-            JSON.parse(
-              JSON.stringify({
-                idempotencyKey,
-                name:
-                  trials === 1
-                    ? config.name
-                    : config.name
-                      ? config.name.slice(0, 100 - suffix.length) + suffix
-                      : `Trial ${trial}/${trials}`,
-                evalSetId: first ? undefined : config.evalSetId,
-                evalSetVersionId: first?.evalSetVersionId ?? config.evalSetVersionId,
-                evaluatorIds: first ? undefined : config.evaluatorIds,
-                evaluatorVersionIds:
-                  first && config.evaluatorIds
-                    ? first.evaluators.map((evaluator) => evaluator.id)
-                    : config.evaluatorVersionIds,
-                config: config.config,
-                policy: config.policy,
-                ci,
-                // Every trial shares the first trial's saved deadline, also after recovery.
-                deadlineAt:
-                  done[0]?.deadlineAt ??
-                  new Date(startedAt + config.deadlineSeconds * 1000).toISOString(),
-                baselineRunId: config.baselineRunId,
-              }),
-            ),
-          );
-          await store.write(`request${key}`, request);
-        }
-        // Recover the invocation before starting the saved deadline, including terminal receipts.
-        if (!invocation) {
-          if (!request) throw new ConfigurationError("Missing invocation creation checkpoint");
+      }
+      if (!request && !invocation) {
+        request = createEvalInvocationInput.parse(
+          JSON.parse(
+            JSON.stringify({
+              idempotencyKey,
+              name: config.name,
+              evalSetId: config.evalSetId,
+              evalSetVersionId: config.evalSetVersionId,
+              evaluatorIds: config.evaluatorIds,
+              evaluatorVersionIds: config.evaluatorVersionIds,
+              config: config.config,
+              policy: config.policy,
+              ci,
+              deadlineAt: new Date(startedAt + config.deadlineSeconds * 1000).toISOString(),
+              baselineRunId: config.baselineRunId,
+              // One trial sends exactly what it always sent.
+              repetitions: trials > 1 ? trials : undefined,
+            }),
+          ),
+        );
+        await store.write("request", request);
+      }
+      // Recover the invocation before starting the saved deadline, including terminal receipts.
+      if (!invocation) {
+        if (!request) throw new ConfigurationError("Missing invocation creation checkpoint");
+        try {
           invocation = await client.createEvalInvocation(request);
+        } catch (error) {
+          const refused = trialsRefusal(error);
+          // Hue created nothing, so the same command starts afresh once Hue accepts it.
+          if (refused !== error) await store.write("request", null);
+          throw refused;
         }
-        const remaining = Date.parse(invocation.deadlineAt) - Date.now();
-        clearTimeout(timer);
-        if (invocation.state === "active" && !invocation.receipt) {
-          if (remaining <= 0) abortDeadline();
-          else timer = setTimeout(abortDeadline, remaining);
-        }
-        await store.write(`invocation${key}`, { id: invocation.id, runId: invocation.runId });
-        if (!invocation.receipt && invocation.state === "active") {
-          if (config.baselineCommand && baselineDirectory && !invocation.manifest.baselineRunId) {
-            baseline = await client.createEvalBaseline(
-              invocation.id,
-              {
-                idempotencyKey: `${invocation.id}:baseline`,
-                ci: { ...ci, commitSha: baseRevision },
-              },
-              controller.signal,
-            );
-            if (baseline.state === "active" && !baseline.receipt) {
-              await execute({
-                client,
-                connection: { apiKey, baseUrl },
-                invocation: baseline,
-                config: { ...config, command: config.baselineCommand, localScorers },
-                projectDirectory: baselineDirectory,
-                checkpointDirectory: checkpointPath(directory, [baseline.runId, "baseline run id"]),
-                signal: controller.signal,
-              });
-              baseline = await settleInvocation(
-                client,
-                baseline,
-                config.scoringTimeoutSeconds,
-                controller.signal,
-              );
-            }
-          }
-          await execute({
-            client,
-            connection: { apiKey, baseUrl },
-            invocation,
-            config: { ...config, localScorers },
-            projectDirectory: dirname(path),
-            checkpointDirectory: checkpointPath(directory, [invocation.runId, "run id"]),
-            signal: controller.signal,
-          });
-          invocation = await settleInvocation(
-            client,
-            invocation,
-            config.scoringTimeoutSeconds,
+      }
+      const remaining = Date.parse(invocation.deadlineAt) - Date.now();
+      clearTimeout(timer);
+      if (invocation.state === "active" && !invocation.receipt) {
+        if (remaining <= 0) abortDeadline();
+        else timer = setTimeout(abortDeadline, remaining);
+      }
+      await store.write("invocation", { id: invocation.id, runId: invocation.runId });
+      if (!invocation.receipt && invocation.state === "active") {
+        if (config.baselineCommand && baselineDirectory && !invocation.manifest.baselineRunId) {
+          baseline = await client.createEvalBaseline(
+            invocation.id,
+            {
+              idempotencyKey: `${invocation.id}:baseline`,
+              ci: { ...ci, commitSha: baseRevision },
+            },
             controller.signal,
           );
+          if (baseline.state === "active" && !baseline.receipt) {
+            await execute({
+              client,
+              connection: { apiKey, baseUrl },
+              invocation: baseline,
+              config: { ...config, command: config.baselineCommand, localScorers },
+              projectDirectory: baselineDirectory,
+              checkpointDirectory: checkpointPath(directory, [baseline.runId, "baseline run id"]),
+              signal: controller.signal,
+            });
+            baseline = await settleInvocation(
+              client,
+              baseline,
+              config.scoringTimeoutSeconds,
+              controller.signal,
+            );
+          }
         }
-        done.push(invocation);
+        // The run holds every trial: the runner starts each case once per repetition.
+        await execute({
+          client,
+          connection: { apiKey, baseUrl },
+          invocation,
+          config: { ...config, localScorers },
+          projectDirectory: dirname(path),
+          checkpointDirectory: checkpointPath(directory, [invocation.runId, "run id"]),
+          signal: controller.signal,
+        });
+        invocation = await settleInvocation(
+          client,
+          invocation,
+          config.scoringTimeoutSeconds,
+          controller.signal,
+        );
       }
-      report = trials > 1 ? trialReport(done, minPassRate) : evalReport(invocation);
+      report = trials > 1 ? trialReport(invocation, minPassRate) : evalReport(invocation);
     }
   } catch (error) {
     if (invocation && client && controller.signal.aborted) {
@@ -505,11 +515,6 @@ export async function runCiEvalCommand(argv: string[], execute: ExecuteCiRun): P
       }
     }
     report = evalReport(invocation);
-    if (finished)
-      report.trials = [
-        ...finished,
-        ...(invocation && !finished.includes(invocation) ? [invocation] : []),
-      ].map(trialRun);
     const auth =
       error instanceof AuthenticationError ||
       (error instanceof HueApiError && [401, 403].includes(error.status ?? 0));

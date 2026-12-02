@@ -83,6 +83,9 @@ export const createEvalInvocationInput = z
     deadlineAt: timestamp,
     /** Compatible completed base run, when one was selected. */
     baselineRunId: id.optional(),
+    /** Runs of each case in the invocation's one run, 1 to 10; omit for 1. Each (case,
+     * repetition) slot is its own execution, and the gate requires every slot. */
+    repetitions: z.number().int().min(1).max(10).optional(),
   })
   .refine(
     (value) => Number(!!value.evalSetId) + Number(!!value.evalSetVersionId) === 1,
@@ -108,6 +111,9 @@ export const evalGateReceipt = z.object({
     z.object({
       /** Frozen case ID. */
       caseId: id,
+      /** Which run of the case produced this result, 1 to the manifest's `repetitions`; absent
+       * when the invocation runs each case once. */
+      repetition: z.number().int().positive().optional(),
       /** Execution that produced this result. */
       executionId: id,
       /** Pinned evaluator version ID. */
@@ -206,6 +212,8 @@ export const evalInvocationEnvelope = z
         ),
         /** Compatible completed base run, when one was selected. */
         baselineRunId: id.nullable(),
+        /** Runs of each case, when the invocation was created with `repetitions` above 1. */
+        repetitions: z.number().int().positive().optional(),
       }),
       /** Immutable server receipt, or null while no receipt exists. */
       receipt: evalGateReceipt.nullable(),

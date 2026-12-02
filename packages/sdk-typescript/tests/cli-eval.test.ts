@@ -21,7 +21,11 @@ import { EvaluationClient, HueApiError } from "../src/evals/client.js";
 import { digest as identityDigest } from "../src/evals/json.js";
 import type { CaseVerdict, ExperimentVerdicts } from "../src/evals/verdicts.js";
 import { TargetCancelledError } from "../src/evals.js";
-import { createEvalInvocationInput, type EvalInvocation } from "../src/evals/invocations.js";
+import {
+  createEvalInvocationInput,
+  type EvalGateReceipt,
+  type EvalInvocation,
+} from "../src/evals/invocations.js";
 import { trialReport } from "../src/cli/eval-reports.js";
 import type {
   Completion,
@@ -100,6 +104,14 @@ function hueStandIn(
     unscoredRepetitions?: number[];
     /** Refuse a run with `repetitions`, as a deployment that predates them does (HTTP 400). */
     refuseRepetitions?: boolean;
+    /** `false`: refuse an eval invocation naming `repetitions` as a deployment that predates the
+     * field does, with its HTTP 400 body. */
+    invocationRepetitions?: false;
+    /** The executions (cases × repetitions) an invocation may hold before Hue refuses it with
+     * HTTP 422 (default 5,000, as Hue). */
+    maxExecutions?: number;
+    /** Answer every eval invocation create with this status and JSON body. */
+    createRefusal?: { status: number; body: unknown };
   } = {},
 ) {
   const state = {
@@ -262,6 +274,8 @@ function hueStandIn(
   const invocations = new Map<string, EvalInvocation>();
   let baseline: EvalInvocation | undefined;
   const creationRequests: unknown[] = [];
+  /** Each eval invocation create's body as sent. */
+  const creationBodies: string[] = [];
   const baselineRequests: unknown[] = [];
   let heldCompletion = false;
   const slowedItems = new Set<string>();
@@ -279,8 +293,30 @@ function hueStandIn(
         return found ? Response.json({ invocation: found }) : new Response(null, { status: 404 });
       }
       if (path === "/eval-invocations" && request.method === "POST") {
-        const body = createEvalInvocationInput.parse(await request.json());
+        const text = await request.text();
+        creationBodies.push(text);
+        if (options.createRefusal)
+          return Response.json(options.createRefusal.body, {
+            status: options.createRefusal.status,
+          });
+        const raw = JSON.parse(text) as Record<string, unknown>;
+        // As a deployment that predates repetitions: its strict schema names the unknown key.
+        if (options.invocationRepetitions === false && "repetitions" in raw)
+          return Response.json(
+            {
+              error: "Invalid request",
+              issues: [{ path: [], message: 'Unrecognized key: "repetitions"' }],
+            },
+            { status: 400 },
+          );
+        const body = createEvalInvocationInput.parse(raw);
         creationRequests.push(body);
+        const repetitions = body.repetitions ?? 1;
+        if (repetitions > (options.maxExecutions ?? 5000))
+          return Response.json(
+            { error: "Cases × repetitions exceeds 5,000 executions" },
+            { status: 422 },
+          );
         invocation = invocations.get(body.idempotencyKey);
         if (!invocation) {
           const experiment = createExperiment({
@@ -288,6 +324,7 @@ function hueStandIn(
             datasetVersionId: version.id,
             scorerVersionIds: [scorerVersion.id],
             config: body.config,
+            ...(repetitions > 1 ? { repetitions } : {}),
           });
           invocation = {
             id: randomUUID(),
@@ -322,6 +359,7 @@ function hueStandIn(
                 },
               ],
               baselineRunId: null,
+              ...(repetitions > 1 ? { repetitions } : {}),
             },
           };
           invocations.set(body.idempotencyKey, invocation);
@@ -362,11 +400,35 @@ function hueStandIn(
               ) ?? invocation);
         if (request.method === "POST") {
           selected.state = path.endsWith("/cancel") ? "cancelled" : "finalized";
-          const passed = calls.completions.some(
-            (completion) =>
-              executions.get(String(completion.executionId))?.experimentId === selected.runId &&
-              completion.output === frozenCase.expected,
+          // With `ciGradeOutput`, one result per (case, repetition) slot whose latest attempt
+          // succeeded, passed when its answer is the expected value; with repetitions each row
+          // names its slot, and the run passes only when every slot passes.
+          const repetitions = selected.manifest.repetitions ?? 1;
+          const rows = Array.from({ length: repetitions }, (_, index) => index + 1).flatMap(
+            (repetition) => {
+              const completion = calls.completions.findLast((item) => {
+                const execution = executions.get(String(item.executionId));
+                return (
+                  execution?.experimentId === selected.runId &&
+                  (execution.repetition ?? 1) === repetition
+                );
+              });
+              if (repetitions > 1 && completion?.state !== "succeeded") return [];
+              const passed = completion?.output === frozenCase.expected;
+              return [
+                {
+                  caseId: frozenCase.id,
+                  ...(repetitions > 1 ? { repetition } : {}),
+                  executionId: String(completion?.executionId ?? randomUUID()),
+                  evaluatorVersionId: scorerVersion.id,
+                  resultId: randomUUID(),
+                  state: "scored",
+                  metrics: [{ name: "refund_recorded", value: passed, passed }],
+                },
+              ];
+            },
           );
+          const passed = rows.length === repetitions && rows.every((row) => row.metrics[0]!.passed);
           if (!options.ciNoReceipt)
             selected.receipt = {
               id: randomUUID(),
@@ -383,18 +445,7 @@ function hueStandIn(
                     : (options.ciVerdict ?? "pass"),
               finalizedAt: new Date().toISOString(),
               executionIds: [],
-              results: options.ciGradeOutput
-                ? [
-                    {
-                      caseId: frozenCase.id,
-                      executionId: randomUUID(),
-                      evaluatorVersionId: scorerVersion.id,
-                      resultId: randomUUID(),
-                      state: "scored",
-                      metrics: [{ name: "refund_recorded", value: passed, passed }],
-                    },
-                  ]
-                : [],
+              results: options.ciGradeOutput ? rows : [],
               reasons: [],
             };
         }
@@ -968,6 +1019,7 @@ function hueStandIn(
     experiments,
     worlds,
     creationRequests,
+    creationBodies,
     baselineRequests,
     results,
     enqueueRun() {
@@ -4310,12 +4362,14 @@ describe("hue eval --repeat", () => {
   );
 });
 
-test("trial reports attribute failing receipts to cases and never excuse unexplained failures", () => {
+test("trial reports read each case's repetitions from one receipt and never excuse unexplained failures", () => {
   const evaluatorVersionId = randomUUID();
   const [a, b] = [randomUUID(), randomUUID()];
-  const trial = (
+  /** One run of `repetitions`; each receipt row is [case, repetition, state, accuracy]. */
+  const run = (
     verdict: "pass" | "fail" | "error",
-    rows: [string, string, number][],
+    rows: [string, number | undefined, string, number][],
+    repetitions = 3,
     pins = [evaluatorVersionId],
   ): EvalInvocation => ({
     id: randomUUID(),
@@ -4341,6 +4395,7 @@ test("trial reports attribute failing receipts to cases and never excuse unexpla
       })),
       evaluators: [],
       baselineRunId: null,
+      repetitions,
     },
     receipt: {
       id: randomUUID(),
@@ -4350,8 +4405,9 @@ test("trial reports attribute failing receipts to cases and never excuse unexpla
       verdict,
       finalizedAt: "2026-11-04T00:00:00Z",
       executionIds: [],
-      results: rows.map(([caseId, state, accuracy]) => ({
+      results: rows.map(([caseId, repetition, state, accuracy]) => ({
         caseId,
+        ...(repetition === undefined ? {} : { repetition }),
         executionId: randomUUID(),
         evaluatorVersionId,
         resultId: randomUUID(),
@@ -4361,57 +4417,87 @@ test("trial reports attribute failing receipts to cases and never excuse unexpla
       reasons: [],
     },
   });
-  const report = trialReport(
-    [
-      trial("pass", []),
-      // b misses its threshold; a's not-applicable row neither passes nor fails it.
-      trial("fail", [
-        [a, "scored", 0.95],
-        [a, "not_applicable", 0],
-        [b, "scored", 0.5],
-      ]),
-      // a has an errored result, so this trial cannot decide it.
-      trial("fail", [
-        [a, "error", 0],
-        [b, "scored", 0.2],
-      ]),
-    ],
-    0.5,
-  );
+  const failing = run("fail", [
+    [a, 1, "scored", 0.95],
+    [b, 1, "scored", 0.95],
+    // b misses its threshold; a's not-applicable row neither passes nor fails it.
+    [a, 2, "scored", 0.95],
+    [a, 2, "not_applicable", 0],
+    [b, 2, "scored", 0.5],
+    // a has an errored result, so this repetition cannot decide it.
+    [a, 3, "error", 0],
+    [b, 3, "scored", 0.2],
+  ]);
+  const report = trialReport(failing, 0.5);
   const gate = report.receipt as Extract<typeof report.receipt, { kind: "trials" }>;
+  expect(gate.trials).toBe(3);
   expect(gate.cases.map((item) => item.states)).toEqual([
     ["passed", "passed", "undecided"],
     ["passed", "failed", "failed"],
   ]);
   expect(gate.cases.map((item) => item.passed)).toEqual([false, false]);
-  expect(report).toMatchObject({ verdict: "fail", exitCode: 1 });
+  expect(report).toMatchObject({
+    invocationId: failing.id,
+    runId: failing.runId,
+    verdict: "fail",
+    exitCode: 1,
+  });
+  // Each trial is the one run, its receipt narrowed to that repetition's rows.
+  expect(report.trials?.map((trial) => [trial.trial, trial.verdict, trial.runId])).toEqual([
+    [1, "pass", failing.runId],
+    [2, "fail", failing.runId],
+    [3, "fail", failing.runId],
+  ]);
+  expect(report.trials?.map((trial) => trial.receipt?.results.length)).toEqual([2, 3, 2]);
   // A failing receipt with no failing case result fails the gate even at a zero pass rate.
   const unexplained = trialReport(
-    [
-      trial("fail", [
-        [a, "scored", 1],
-        [b, "scored", 1],
-      ]),
-    ],
+    run(
+      "fail",
+      [
+        [a, 1, "scored", 1],
+        [b, 1, "scored", 1],
+        [a, 2, "scored", 1],
+        [b, 2, "scored", 1],
+      ],
+      2,
+    ),
     0,
   );
   expect(unexplained.verdict).toBe("fail");
   expect((unexplained.receipt as typeof gate).reasons).toEqual([
-    "Trial 1 failed without a failing case result",
+    "The run failed without a failing case result",
   ]);
-  expect(trialReport([trial("pass", []), trial("error", [])], 0).verdict).toBe("error");
-  // A pinned evaluator with no row leaves a case undecided; a failing row still decides one.
+  // An errored run decides the verdict; its decided repetitions still count.
+  const errored = trialReport(
+    run(
+      "error",
+      [
+        [a, 1, "scored", 1],
+        [b, 1, "scored", 1],
+        [b, 2, "scored", 1],
+      ],
+      2,
+    ),
+    0,
+  );
+  expect(errored.verdict).toBe("error");
+  expect((errored.receipt as typeof gate).cases.map((item) => item.states)).toEqual([
+    ["passed", "undecided"],
+    ["passed", "passed"],
+  ]);
+  expect(errored.trials?.map((trial) => trial.verdict)).toEqual(["pass", "error"]);
+  // A pinned evaluator with no row leaves a case undecided; a failing row still decides one. A row
+  // without a repetition is the first.
   const partial = trialReport(
-    [
-      trial(
-        "fail",
-        [
-          [a, "scored", 1],
-          [b, "scored", 0.1],
-        ],
-        [evaluatorVersionId, randomUUID()],
-      ),
-    ],
+    run(
+      "fail",
+      [
+        [a, undefined, "scored", 1],
+        [b, undefined, "scored", 0.1],
+      ],
+      1,
+      [evaluatorVersionId, randomUUID()],
+    ),
     0,
   );
   expect((partial.receipt as typeof gate).cases.map((item) => item.states)).toEqual([
@@ -5061,41 +5147,55 @@ describe("CI invocation CLI", () => {
     15_000,
   );
 
-  /** An agent whose second run answers wrongly; it counts runs in the project directory. */
-  const flakyAgent = (second: string) => `
+  /** An agent that answers wrongly on the given runs; it counts runs in the project directory.
+   * With `concurrency: 1`, run k of a one-case selection is its repetition k. */
+  const flakyAgent = (wrong: number[], before = "") => `
     import { existsSync, readFileSync, writeFileSync } from 'node:fs';
     const file = process.env.HUE_PROJECT_DIR + '/runs';
     const run = existsSync(file) ? Number(readFileSync(file, 'utf8')) + 1 : 1;
     writeFileSync(file, String(run));
-    ${second}
-    console.log(run === 2 ? 'wrong' : 'saved');
+    ${before}
+    console.log(${JSON.stringify(wrong)}.includes(run) ? 'wrong' : 'saved');
   `;
+  const trialsConfig = (fixture: ReturnType<typeof hueStandIn>, extra: object = {}) =>
+    JSON.stringify({
+      evalSetVersionId: fixture.version.id,
+      command: 'node "$HUE_PROJECT_DIR/agent.mjs"',
+      name: "Refunds",
+      concurrency: 1,
+      scoringTimeoutSeconds: 2,
+      ...extra,
+    });
 
-  test("CI trials gate each case on its pass rate and re-gate saved receipts", async () => {
+  test("CI trials run as one invocation's repetitions and gate each case on its pass rate", async () => {
     const fixture = hueStandIn({ answerOnlyScenario: true, ciGradeOutput: true });
     const directory = await mkdtemp(join(tmpdir(), "hue-ci-trials-"));
     try {
-      await writeFile(join(directory, "agent.mjs"), flakyAgent(""));
-      await writeFile(
-        join(directory, "hue.eval.json"),
-        JSON.stringify({
-          evalSetVersionId: fixture.version.id,
-          command: 'node "$HUE_PROJECT_DIR/agent.mjs"',
-          name: "Refunds",
-          trials: 3,
-          scoringTimeoutSeconds: 2,
-        }),
-      );
+      await writeFile(join(directory, "agent.mjs"), flakyAgent([2]));
+      await writeFile(join(directory, "hue.eval.json"), trialsConfig(fixture, { trials: 3 }));
       const strict = await hue(["--ci", "--json"], {
         cwd: directory,
         env: { HUE_BASE_URL: fixture.baseUrl },
       });
       expect({ status: strict.status, stderr: strict.stderr }).toEqual({ status: 1, stderr: "" });
+      // One invocation of three repetitions, named as configured; each slot starts once.
+      expect(fixture.creationBodies).toHaveLength(1);
+      expect(JSON.parse(fixture.creationBodies[0]!)).toMatchObject({
+        name: "Refunds",
+        repetitions: 3,
+      });
+      expect(fixture.experiments.size).toBe(1);
+      expect(fixture.calls.starts.map((start) => start.repetition)).toEqual([undefined, 2, 3]);
+      expect(fixture.calls.completions.map((completion) => completion.output)).toEqual([
+        "saved",
+        "wrong",
+        "saved",
+      ]);
       const report = JSON.parse(strict.stdout);
+      const invocation = [...fixture.experiments.keys()][0];
       expect(report).toMatchObject({
-        invocationId: null,
-        runId: null,
-        runUrl: null,
+        runId: invocation,
+        runUrl: `${fixture.baseUrl}/runs/${invocation}`,
         verdict: "fail",
         category: "quality_failure",
         exitCode: 1,
@@ -5114,31 +5214,37 @@ describe("CI invocation CLI", () => {
               states: ["passed", "failed", "passed"],
             },
           ],
+          reasons: [`Case ${fixture.frozenCase.id} passed 2 of 3 trials, below 1`],
         },
       });
+      expect(report.invocationId).toEqual(expect.any(String));
       expect(report.receipt.passRate).toBeCloseTo(2 / 3);
-      expect(report.trials.map((trial: { verdict: string }) => trial.verdict)).toEqual([
-        "pass",
-        "fail",
-        "pass",
+      // Each trial is the one run, its receipt narrowed to that repetition's result.
+      expect(
+        report.trials.map(
+          (trial: { trial: number; verdict: string; runId: string; receipt: EvalGateReceipt }) => [
+            trial.trial,
+            trial.verdict,
+            trial.runId,
+            trial.receipt.verdict,
+            trial.receipt.results.map((row) => row.repetition),
+          ],
+        ),
+      ).toEqual([
+        [1, "pass", invocation, "fail", [1]],
+        [2, "fail", invocation, "fail", [2]],
+        [3, "pass", invocation, "fail", [3]],
       ]);
-      expect(new Set(report.trials.map((trial: { runUrl: string }) => trial.runUrl)).size).toBe(3);
-      expect(fixture.calls.completions.map((completion) => completion.output)).toEqual([
-        "saved",
-        "wrong",
-        "saved",
-      ]);
-      expect(fixture.creationRequests.map((request) => (request as { name: string }).name)).toEqual(
-        ["Refunds · trial 1/3", "Refunds · trial 2/3", "Refunds · trial 3/3"],
-      );
       const junit = await readFile(join(directory, ".hue/reports/junit.xml"), "utf8");
       expect(junit).toContain('tests="5" failures="2"');
       expect(junit).toContain('name="pass rate"');
       expect(junit).toContain(`name="${fixture.scorerVersion.id} · trial 2"`);
-      expect(await readFile(join(directory, ".hue/reports/summary.md"), "utf8")).toContain(
-        `| ${fixture.frozenCase.id} | 2/3 | fail |`,
-      );
+      const summary = await readFile(join(directory, ".hue/reports/summary.md"), "utf8");
+      expect(summary).toContain(`| ${fixture.frozenCase.id} | 2/3 | fail |`);
+      expect(summary).toContain("- Trial 2: fail\n");
+      expect(summary).toContain(`Run: ${fixture.baseUrl}/runs/${invocation}`);
 
+      // At 0.6, two of three passes the case; re-gating replays the saved invocation.
       const lenient = await hue(["--ci", "--min-pass-rate", "0.6"], {
         cwd: directory,
         env: { HUE_BASE_URL: fixture.baseUrl },
@@ -5153,49 +5259,158 @@ describe("CI invocation CLI", () => {
       );
       expect(saved).toMatchObject({ verdict: "pass", category: "pass", exitCode: 0, errors: [] });
       expect(saved.receipt).toMatchObject({ verdict: "pass", minPassRate: 0.6, reasons: [] });
-      // Re-gating replays the saved invocations and runs no agent.
       expect(fixture.calls.completions).toHaveLength(3);
-      expect(fixture.creationRequests.slice(3)).toEqual(fixture.creationRequests.slice(0, 3));
+      expect(fixture.creationBodies).toEqual([
+        fixture.creationBodies[0],
+        fixture.creationBodies[0],
+      ]);
 
-      // A trial created on recovery keeps the deadline the first trial saved.
-      const [checkpoint] = await readdir(join(directory, ".hue/ci"));
-      await rm(join(directory, ".hue/ci", checkpoint!, "request-3.json"));
-      await sleep(5);
-      const recovered = await hue(["--ci", "--json"], {
-        cwd: directory,
-        env: { HUE_BASE_URL: fixture.baseUrl },
-      });
-      expect(recovered.status).toBe(1);
-      expect(fixture.calls.completions).toHaveLength(4);
-      const deadlines = fixture.creationRequests.map(
-        (request) => (request as { deadlineAt: string }).deadlineAt,
-      );
-      expect(new Set(deadlines)).toEqual(new Set([deadlines[0]]));
+      // One of three stays below 0.6.
+      const once = await mkdtemp(join(tmpdir(), "hue-ci-trials-once-"));
+      try {
+        await writeFile(join(once, "agent.mjs"), flakyAgent([2, 3]));
+        await writeFile(join(once, "hue.eval.json"), trialsConfig(fixture, { trials: 3 }));
+        const low = await hue(["--ci", "--json", "--min-pass-rate", "0.6"], {
+          cwd: once,
+          env: { HUE_BASE_URL: fixture.baseUrl },
+        });
+        expect(low.status).toBe(1);
+        expect(JSON.parse(low.stdout).receipt).toMatchObject({
+          verdict: "fail",
+          minPassRate: 0.6,
+          cases: [{ passes: 1, scored: 3, passed: false, states: ["passed", "failed", "failed"] }],
+          reasons: [`Case ${fixture.frozenCase.id} passed 1 of 3 trials, below 0.6`],
+        });
+      } finally {
+        await rm(once, { recursive: true, force: true });
+      }
     } finally {
       fixture.stop();
       await rm(directory, { recursive: true, force: true });
     }
   }, 30_000);
 
-  test("CI trials resume an interrupted invocation without running finished trials again", async () => {
+  test("CI with one trial sends no repetitions and reports the server receipt", async () => {
+    // A deployment that predates repetitions still runs one trial.
+    const fixture = hueStandIn({
+      answerOnlyScenario: true,
+      ciGradeOutput: true,
+      invocationRepetitions: false,
+    });
+    const directory = await mkdtemp(join(tmpdir(), "hue-ci-one-trial-"));
+    try {
+      await writeFile(join(directory, "agent.mjs"), flakyAgent([]));
+      await writeFile(join(directory, "hue.eval.json"), trialsConfig(fixture));
+      const result = await hue(["--ci", "--json"], {
+        cwd: directory,
+        env: { HUE_BASE_URL: fixture.baseUrl },
+      });
+      expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: "" });
+      expect(fixture.creationBodies).toHaveLength(1);
+      expect(fixture.creationBodies[0]).not.toContain("repetitions");
+      // The client sends keys sorted; a single trial's are those it sent before trials existed.
+      expect(Object.keys(JSON.parse(fixture.creationBodies[0]!))).toEqual([
+        "ci",
+        "config",
+        "deadlineAt",
+        "evalSetVersionId",
+        "idempotencyKey",
+        "name",
+        "policy",
+      ]);
+      expect(fixture.calls.starts).toHaveLength(1);
+      expect(fixture.calls.starts[0]).not.toHaveProperty("repetition");
+      const report = JSON.parse(result.stdout);
+      expect(report).not.toHaveProperty("trials");
+      expect(report.receipt).not.toHaveProperty("kind");
+      expect(report.receipt.results).toEqual([
+        expect.not.objectContaining({ repetition: expect.anything() }),
+      ]);
+    } finally {
+      fixture.stop();
+      await rm(directory, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test.each([
+    {
+      name: "a deployment that predates repetitions",
+      fixture: { invocationRepetitions: false } as const,
+      status: 2,
+      category: "configuration_error",
+      message: "This Hue server does not support --trials as one run",
+    },
+    {
+      name: "more than 5,000 executions",
+      fixture: { maxExecutions: 2 },
+      status: 2,
+      category: "configuration_error",
+      message: "Cases × trials exceeds 5,000 executions; lower trials or select fewer cases",
+    },
+    {
+      name: "another invalid request",
+      fixture: {
+        createRefusal: {
+          status: 400,
+          body: {
+            error: "Invalid request",
+            issues: [{ path: ["policy"], message: "Invalid input" }],
+          },
+        },
+      },
+      status: 1,
+      category: "hue_error",
+      message: "Hue evaluation could not complete; recover with hue eval status",
+    },
+  ])("CI trials refused by $name", async ({ fixture: options, status, category, message }) => {
+    const fixture = hueStandIn({ answerOnlyScenario: true, ...options });
+    const directory = await mkdtemp(join(tmpdir(), "hue-ci-trials-refused-"));
+    try {
+      await writeFile(join(directory, "agent.mjs"), flakyAgent([]));
+      await writeFile(join(directory, "hue.eval.json"), trialsConfig(fixture, { trials: 3 }));
+      const env = { HUE_BASE_URL: fixture.baseUrl };
+      const refused = await hue(["--ci", "--json"], { cwd: directory, env });
+      expect(refused.status).toBe(status);
+      expect(JSON.parse(refused.stdout)).toMatchObject({
+        invocationId: null,
+        runId: null,
+        verdict: null,
+        category,
+        errors: [{ code: category, message }],
+      });
+      expect(JSON.parse(fixture.creationBodies[0]!)).toMatchObject({ repetitions: 3 });
+      expect(fixture.calls.starts).toEqual([]);
+      // Never several invocations instead: a rerun sends the same one request.
+      const again = await hue(["--ci", "--json"], { cwd: directory, env });
+      expect(again.status).toBe(status);
+      expect(fixture.creationBodies).toHaveLength(2);
+      for (const body of fixture.creationBodies)
+        expect(JSON.parse(body)).toMatchObject({ name: "Refunds", repetitions: 3 });
+      // A refusal that created nothing frees the saved request; any other keeps it.
+      const [first, second] = fixture.creationBodies.map(
+        (body) => (JSON.parse(body) as { idempotencyKey: string }).idempotencyKey,
+      );
+      expect(first === second).toBe(status === 1);
+    } finally {
+      fixture.stop();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  test("CI trials resume an interrupted run without running finished repetitions again", async () => {
     const fixture = hueStandIn({ answerOnlyScenario: true, ciGradeOutput: true });
     const directory = await mkdtemp(join(tmpdir(), "hue-ci-trials-resume-"));
     try {
       await writeFile(
         join(directory, "agent.mjs"),
         flakyAgent(
+          [],
           "if (run === 2) { writeFileSync(process.env.HUE_PROJECT_DIR + '/started', ''); await new Promise((done) => setTimeout(done, 30_000)); }",
         ),
       );
       await writeFile(
         join(directory, "hue.eval.json"),
-        JSON.stringify({
-          evalSetVersionId: fixture.version.id,
-          command: 'node "$HUE_PROJECT_DIR/agent.mjs"',
-          trials: 2,
-          minPassRate: 0.5,
-          scoringTimeoutSeconds: 2,
-        }),
+        trialsConfig(fixture, { trials: 2, minPassRate: 0.5 }),
       );
       const env = { HUE_BASE_URL: fixture.baseUrl };
       const interrupted = await hue(["--ci", "--json"], {
@@ -5204,14 +5419,13 @@ describe("CI invocation CLI", () => {
         interruptAfter: { file: join(directory, "started"), times: 1, signal: "SIGTERM" },
       });
       expect(interrupted.status).toBe(130);
-      expect(JSON.parse(interrupted.stdout)).toMatchObject({
+      // As a single run: the run's own receipt.
+      const cancelled = JSON.parse(interrupted.stdout);
+      expect(cancelled).toMatchObject({
         category: "cancelled",
-        receipt: { verdict: "cancelled" },
-        trials: [
-          { trial: 1, verdict: "pass" },
-          { trial: 2, verdict: "cancelled" },
-        ],
+        receipt: { verdict: "cancelled", results: [{ repetition: 1 }] },
       });
+      expect(cancelled).not.toHaveProperty("trials");
       const resumed = await hue(["--ci", "--json"], { cwd: directory, env });
       expect(resumed.status).toBe(1);
       const report = JSON.parse(resumed.stdout);
@@ -5224,8 +5438,10 @@ describe("CI invocation CLI", () => {
         cases: [{ passes: 1, scored: 1, states: ["passed", "undecided"], passed: false }],
       });
       expect(fixture.calls.starts).toHaveLength(2);
-      expect(fixture.creationRequests).toHaveLength(4);
-      expect(fixture.creationRequests.slice(2)).toEqual(fixture.creationRequests.slice(0, 2));
+      expect(fixture.creationBodies).toEqual([
+        fixture.creationBodies[0],
+        fixture.creationBodies[0],
+      ]);
     } finally {
       fixture.stop();
       await rm(directory, { recursive: true, force: true });
