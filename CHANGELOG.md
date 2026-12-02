@@ -31,7 +31,10 @@ refuses to publish a version without a matching entry below.
   passes out of n and its pass rate, and the summary prints
   `Pass rate 80% (4/5) · 0 of 1 case passed every repetition`. A case passes when every
   repetition passes, or at least `--min-pass-rate <r>` of them. `--json`, `--baseline` and
-  `--check` read the repetitions. `--worker` and `--ci` refuse `--repeat`.
+  `--check` read the repetitions. `--worker` and `--ci` refuse `--repeat`. `--repeat` needs a
+  Hue release that runs repetitions, which is not out yet; until then Hue refuses the run and
+  the CLI prints `This Hue server does not support --repeat`. A run without `--repeat` is
+  unaffected.
 - `createExperiment` takes `repetitions`, and so does a `pins` definition of `runSimulation`.
   `runExperiment` runs each case once per repetition within `concurrency`, gives the target
   `repetition` and `repetitions`, and reports each completed execution in `report.executions`.

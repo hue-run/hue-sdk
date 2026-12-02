@@ -1266,7 +1266,9 @@ Each case keeps its own files, environment and checkpoint.
 ### Run each case more than once
 
 An agent can pass a case once and fail it the next time. `--repeat <n>` (1 to 10) runs each case
-of a one-shot run n times in one run, to show how often the agent passes each case:
+of a one-shot run n times in one run, to show how often the agent passes each case. It needs a Hue
+release that runs repetitions, which is not out yet; until then Hue refuses the run and the CLI
+prints `This Hue server does not support --repeat`.
 
 ```sh
 npx -y @hue-run/sdk eval --set "Refund flow" --command "node agent.mjs" --repeat 5
