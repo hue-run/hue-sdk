@@ -128,17 +128,29 @@ _REGISTRY_FIELD_ALIASES = (
     ("scorerVersionId", "evaluatorVersionId"),
 )
 _REGISTRY_ENVELOPES = frozenset(("items", "item", "versions", "version"))
+# Past any envelope nesting Hue sends, and shallow enough that a walk stays far inside the
+# recursion limit on every supported Python.
+_ALIAS_DEPTH = 64
 
 
 def _product_registry_fields(value: Any) -> Any:
     """Add product names only to Hue envelopes, leaving customer JSON untouched."""
+    try:
+        return _registry_fields(value, 0)
+    except RecursionError:
+        raise HueApiError(reason="malformed_response") from None
+
+
+def _registry_fields(value: Any, depth: int) -> Any:
+    if depth > _ALIAS_DEPTH:
+        raise HueApiError(reason="malformed_response")
     if isinstance(value, list):
-        return [_product_registry_fields(item) for item in value]
+        return [_registry_fields(item, depth + 1) for item in value]
     if not isinstance(value, dict):
         return value
     result = dict(value)
     for key in _REGISTRY_ENVELOPES & result.keys():
-        result[key] = _product_registry_fields(result[key])
+        result[key] = _registry_fields(result[key], depth + 1)
     for legacy, product in _REGISTRY_FIELD_ALIASES:
         if legacy in result:
             if product in result and result[product] != result[legacy]:
@@ -169,16 +181,25 @@ _RUN_ENVELOPES = frozenset(
 
 def _product_run_fields(value: Any, kind: str) -> Any:
     """Name Hue run/scoring envelopes without changing customer JSON fields."""
+    try:
+        return _run_fields(value, kind, 0)
+    except RecursionError:
+        raise HueApiError(reason="malformed_response") from None
+
+
+def _run_fields(value: Any, kind: str, depth: int) -> Any:
+    if depth > _ALIAS_DEPTH:
+        raise HueApiError(reason="malformed_response")
     if isinstance(value, list):
-        return [_product_run_fields(item, kind) for item in value]
+        return [_run_fields(item, kind, depth + 1) for item in value]
     if not isinstance(value, dict):
         return value
     result = dict(value)
     for key in _RUN_ENVELOPES & result.keys():
-        result[key] = _product_run_fields(result[key], kind)
+        result[key] = _run_fields(result[key], kind, depth + 1)
     for key in ("evaluation", "scoring"):
         if key in result:
-            result[key] = _product_run_fields(result[key], "scoring")
+            result[key] = _run_fields(result[key], "scoring", depth + 1)
     identity_alias = ("runId", "scoringId") if kind == "result" else ("experimentId", "runId")
     aliases = (*_RUN_FIELD_ALIASES, identity_alias)
     for legacy, product in aliases:
