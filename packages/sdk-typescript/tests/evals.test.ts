@@ -40,6 +40,7 @@ import {
   type ExperimentCase,
   type JsonValue,
   type Result,
+  type ResultSummary,
   type ScorerVersion,
   type Subject,
 } from "../src/evals.js";
@@ -98,6 +99,7 @@ function fixture() {
     { id: string; subjectId: string; hasOutput: boolean; traceSnapshotId: string | null }[]
   >();
   const results: Result[] = [];
+  const resultReceipts = new Map<string, ResultSummary[]>();
   const requests: { path: string; body: Record<string, unknown> }[] = [];
   const receipts = new Map<string, { body: string; response: unknown }>();
   const traceIds = new Set<string>();
@@ -324,7 +326,12 @@ function fixture() {
       if (experimentMatch) {
         const exp = experiments.get(experimentMatch[1])!;
         if (!exp) return new Response(null, { status: 404 });
-        if (experimentMatch[4]) return send({ id: exp.id, finishedAt: new Date().toISOString() });
+        if (experimentMatch[4]) {
+          if (exp.finishedAt)
+            return Response.json({ error: "Experiment is already finished" }, { status: 409 });
+          exp.finishedAt = new Date().toISOString();
+          return send({ id: exp.id, finishedAt: exp.finishedAt });
+        }
         if (experimentMatch[3]) {
           if (startFailures-- > 0) return new Response(null, { status: 503 });
           const execution = {
@@ -453,11 +460,20 @@ function fixture() {
             nextCursor: null,
           });
         }
-        if (request.method === "GET") return send({ items: [], nextCursor: null });
+        const scoringId = runMatch[1]!;
+        const stored = resultReceipts.get(scoringId) ?? [];
+        if (request.method === "GET") return send({ items: stored, nextCursor: null });
         if (resultFailures-- > 0) return new Response(null, { status: 503 });
         const submitted = body.results as Result[];
         results.push(...submitted);
-        return send({ ids: submitted.map(() => randomUUID()) });
+        const newReceipts = submitted.map((result) => ({
+          id: randomUUID(),
+          itemId: result.evaluationItemId,
+          scorerVersionId: result.scorerVersionId,
+          state: result.state,
+        }));
+        resultReceipts.set(scoringId, [...stored, ...newReceipts]);
+        return send({ ids: newReceipts.map(({ id }) => id) });
       }
       if (path.startsWith("/evaluation-subjects/")) return send(subjects.get(path.split("/")[2]));
       return new Response(null, { status: 404 });
@@ -2673,6 +2689,41 @@ describe("installed evaluation API and runner contract", () => {
       expect(f.results).toHaveLength(4);
       const completions = f.requests.filter((request) => request.path.endsWith("/complete"));
       expect(completions[0].body).toEqual(completions[1].body);
+    } finally {
+      await hue.shutdown();
+      f.server.stop(true);
+    }
+  });
+  test("a fresh checkpoint recovers an already-finished experiment", async () => {
+    const f = fixture();
+    const exp = f.create();
+    let calls = 0;
+    const hue = createHue({
+      apiKey: key,
+      baseUrl: f.baseUrl,
+      serviceName: "recover-finished",
+      captureContent: false,
+    });
+    const options = {
+      concurrency: 1,
+      client: f.client,
+      hue,
+      experimentId: exp.id,
+      checkpointDirectory: await directory(),
+      persistResultContent: true,
+      traceEvidence: { mode: "required" as const },
+      target: () => {
+        calls++;
+        return "answer";
+      },
+    };
+    try {
+      const original = await runExperiment(options);
+      const recovered = await runExperiment({ ...options, checkpointDirectory: await directory() });
+      expect(recovered).toEqual(original);
+      expect(calls).toBe(f.cases.length);
+      expect(f.requests.filter(({ path }) => path.endsWith("/finish"))).toHaveLength(1);
+      expect(f.results).toHaveLength(original.resultIds.length);
     } finally {
       await hue.shutdown();
       f.server.stop(true);
