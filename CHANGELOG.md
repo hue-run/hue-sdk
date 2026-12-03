@@ -8,6 +8,13 @@ refuses to publish a version without a matching entry below.
 
 ## @hue-run/sdk (TypeScript)
 
+### [0.31.2] - 2026-12-03
+
+#### Fixed
+
+- The evaluation runner skips target startup when a World creation response arrives after its
+  deadline and five-second margin. The case records `TargetTimeout`.
+
 ### [0.31.1] - 2026-12-03
 
 #### Fixed

@@ -1564,6 +1564,7 @@ test("a target that hangs is stopped at its world's deadline, its case ends as a
     captureContent: false,
   });
   const startedAt = performance.now();
+  let aborted = false;
   try {
     await runLocalAgent({
       client: createEvaluationClient({ apiKey: key, baseUrl: f.baseUrl }),
@@ -1576,22 +1577,59 @@ test("a target that hangs is stopped at its world's deadline, its case ends as a
       target: (_inputs, _tools, context) =>
         new Promise((_, reject) => {
           // A candidate that listens stops; one that does not is left behind either way.
-          context.signal?.addEventListener("abort", () =>
+          context.signal?.addEventListener("abort", () => {
+            aborted = true;
             reject(
               context.signal!.reason instanceof Error
                 ? context.signal!.reason
                 : new Error(String(context.signal!.reason)),
-            ),
-          );
+            );
+          });
         }),
     });
     expect(performance.now() - startedAt).toBeLessThan(5_000);
+    expect(aborted).toBe(true);
     expect(f.calls.completions).toEqual([
       expect.objectContaining({ state: "error", errorType: "TargetTimeout" }),
     ]);
     expect([...f.worlds.values()].map((world) => world.status)).toEqual(["abandoned"]);
     expect(f.calls.localRun).toEqual([{ state: "completed" }]);
     expect(f.calls.experimentFinished).toBe(1);
+  } finally {
+    await hue.shutdown();
+    f.server.stop(true);
+  }
+});
+
+test("a World handoff received after its deadline and margin never invokes the target", async () => {
+  const f = fixture({ capabilityStatus: 200, worldTtlMs: -6_000, expireOnFinish: true });
+  const hue = createHue({
+    apiKey: key,
+    baseUrl: f.baseUrl,
+    serviceName: "late-world",
+    captureContent: false,
+  });
+  let calls = 0;
+  try {
+    await runLocalAgent({
+      client: createEvaluationClient({ apiKey: key, baseUrl: f.baseUrl }),
+      environmentClient: createEnvironmentClient({ apiKey: key, baseUrl: f.baseUrl }),
+      hue,
+      checkpointDirectory: await mkdtemp(join(tmpdir(), "hue-late-world-")),
+      agent: { key: "reference", name: "Reference", revision: "1" },
+      maxRuns: 1,
+      worldTtlSeconds: 1,
+      target: () => {
+        calls++;
+        return "unexpected";
+      },
+    });
+    expect(calls).toBe(0);
+    expect(f.calls.completions).toEqual([
+      expect.objectContaining({ state: "error", errorType: "TargetTimeout" }),
+    ]);
+    expect([...f.worlds.values()].map((world) => world.status)).toEqual(["expired"]);
+    expect(f.calls.localRun).toEqual([{ state: "completed" }]);
   } finally {
     await hue.shutdown();
     f.server.stop(true);
