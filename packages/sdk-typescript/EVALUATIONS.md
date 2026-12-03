@@ -315,8 +315,10 @@ candidate. `maxRuns` counts runs that settled either way. Inside a run, one case
 does not stop the cases beside it; a failure every case would share (Hue not answering or
 refusing, telemetry not accepted, a world that could not be sealed) stops new cases from
 starting until the run resumes. Each world's lifetime is `worldTtlSeconds` (the server's default
-is an hour): a target still running past it is told through `context.signal`, its case ends as
-an `error` of type `TargetTimeout` and the world is sealed abandoned. Public package acceptance
+is an hour). The runner allows a five-second margin for in-flight work and clock skew, then aborts
+`context.signal` for an active target. If the World handoff arrives after that margin, the runner
+ends the case at startup. In both cases the execution ends with
+`TargetTimeout` and the runner asks Hue to seal the world as abandoned. Public package acceptance
 proves this lifecycle against local fixtures; exact installed-registry-package to hosted-facade
 acceptance remains a post-publication Fern gate.
 

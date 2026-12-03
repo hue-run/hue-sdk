@@ -420,10 +420,18 @@ export async function runEnvironmentTarget(
   );
   const world = worldHandoff(run);
   const timing = { ...SEAL_TIMING, ...options.sealTiming };
+  const targetDeadline = Date.parse(run.expiresAt) + DEADLINE_MARGIN_MS;
+  const timeBeforeDeadline = () => {
+    const remaining = targetDeadline - Date.now();
+    if (remaining <= 0) throw new TargetTimeoutError(run.id, run.expiresAt);
+    return remaining;
+  };
   let finalized = false;
   try {
     await progress({ type: "world_created", environmentRunId: run.id });
     if (options.signal?.aborted) throw new TargetCancelledError();
+    // The create response can arrive after the target's deadline.
+    timeBeforeDeadline();
     // A gateway world refuses Hue-native actions (409 simulation_world); its agent reaches
     // the provider mirrors in `world` instead.
     const tools = world
@@ -523,21 +531,18 @@ export async function runEnvironmentTarget(
     // signal a moment after the deadline and, whether or not it listens, its case ends as a
     // `TargetTimeout` and the world is sealed abandoned; a promise that never settles is left
     // behind rather than holding the run open for good.
-    const expiresAt = Date.parse(run.expiresAt);
+    const remaining = timeBeforeDeadline();
     const deadline = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timedOut = new Promise<never>((_, reject) => {
-      if (!Number.isFinite(expiresAt)) return;
-      timer = setTimeout(
-        () => {
-          // The timeout is decided before the target is told: a target that rejects with its
-          // own abort error on the signal must not win the race and be saved as its own error.
-          const error = new TargetTimeoutError(run.id, run.expiresAt);
-          reject(error);
-          deadline.abort(error);
-        },
-        Math.max(0, expiresAt + DEADLINE_MARGIN_MS - Date.now()),
-      );
+      if (!Number.isFinite(remaining)) return;
+      timer = setTimeout(() => {
+        // The timeout is decided before the target is told: a target that rejects with its
+        // own abort error on the signal must not win the race and be saved as its own error.
+        const error = new TargetTimeoutError(run.id, run.expiresAt);
+        reject(error);
+        deadline.abort(error);
+      }, remaining);
     });
     let output: JsonValue | TargetResult | undefined;
     try {
