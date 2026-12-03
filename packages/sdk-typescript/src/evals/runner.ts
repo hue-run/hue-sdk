@@ -1390,6 +1390,7 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
       });
       report.resultIds = [...new Set([...report.resultIds, ...recovered.resultIds])];
     }
+    if (experiment.finishedAt) return report;
     let finish = await store.read<{ key: string }>("finish");
     if (!finish) {
       finish = { key: randomUUID() };

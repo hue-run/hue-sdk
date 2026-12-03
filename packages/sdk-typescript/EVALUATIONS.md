@@ -230,6 +230,11 @@ After a target completes and local scoring finishes, the runner saves the allowe
 
 A crash between target completion and saving its permitted result still leaves an uncertain outcome; metadata-only mode intentionally cannot reconstruct discarded output. Export acknowledgement is saved separately. If required telemetry export was not acknowledged, a fresh empty exporter is not evidence of prior receipt: automatic completion is refused. Inspect/export the original trace or use the low-level completion API with an explicit omission policy; do not rerun a known completed target to manufacture telemetry. API completion/results retain their own idempotency guarantees for explicit recovery.
 
+To recover completed executions from Hue, call `runExperiment` with the original `experimentId`
+and a fresh private checkpoint directory. Each recovered execution needs a saved subject. The
+runner returns existing result IDs and computes missing local scores in the original scoring run.
+If Hue already recorded the finish time, the runner returns the report after recovery.
+
 Concurrent flush calls each perform a fresh serialized drain. Because OTLP partial responses do not identify rejected records, any export failure during a case prevents the runner from acknowledging that case's required evidence, including a failure already surfaced by another concurrent flush. This deliberately favors explicit recovery over accepting possibly incomplete evidence.
 
 The runner stops scheduling more cases after an operational failure and waits for already active cases before releasing the lock. It does not undo target side effects. A historical rescore can repeat local scoring after a crash before its checkpoint was saved; its result uploads use saved immutable payloads and stable keys once prepared.
