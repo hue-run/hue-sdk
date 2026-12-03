@@ -8,6 +8,13 @@ refuses to publish a version without a matching entry below.
 
 ## @hue-run/sdk (TypeScript)
 
+### [0.31.3] - 2026-12-03
+
+#### Fixed
+
+- `runExperiment` returns the recovered report when Hue has already finished the experiment.
+  A fresh checkpoint reuses the saved finish time instead of sending a new finish request.
+
 ### [0.31.2] - 2026-12-03
 
 #### Fixed
