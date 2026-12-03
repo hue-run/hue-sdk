@@ -164,15 +164,32 @@ const registryFieldAliases = [
   ["scorerVersionId", "evaluatorVersionId"],
 ] as const;
 const registryEnvelopes = new Set(["items", "item", "versions", "version"]);
+// Past any envelope nesting Hue sends, and shallow enough that a walk stays far inside the stack.
+const ALIAS_DEPTH = 64;
+
+/** A response a walk could not finish without overflowing the stack is malformed. */
+function aliasedWithin<T>(walk: () => T): T {
+  try {
+    return walk();
+  } catch (error) {
+    if (error instanceof RangeError) throw new HueApiError();
+    throw error;
+  }
+}
 
 // Only Hue response envelopes are traversed. Case inputs, metadata, and evaluator
 // definitions are customer JSON and must retain their original field names.
 function productRegistryFields<T>(value: unknown): T {
-  if (Array.isArray(value)) return value.map((item) => productRegistryFields(item)) as T;
+  return aliasedWithin(() => registryFields(value, 0));
+}
+
+function registryFields<T>(value: unknown, depth: number): T {
+  if (depth > ALIAS_DEPTH) throw new HueApiError();
+  if (Array.isArray(value)) return value.map((item) => registryFields(item, depth + 1)) as T;
   if (value === null || typeof value !== "object") return value as T;
   const result: Record<string, unknown> = { ...(value as Record<string, unknown>) };
   for (const key of registryEnvelopes) {
-    if (Object.hasOwn(result, key)) result[key] = productRegistryFields(result[key]);
+    if (Object.hasOwn(result, key)) result[key] = registryFields(result[key], depth + 1);
   }
   for (const [legacy, product] of registryFieldAliases) {
     if (Object.hasOwn(result, legacy)) {
@@ -219,14 +236,19 @@ const runResponseEnvelopes = new Set([
 ]);
 
 function productRunFields<T>(value: unknown, kind: "run" | "scoring" | "result"): T {
-  if (Array.isArray(value)) return value.map((item) => productRunFields(item, kind)) as T;
+  return aliasedWithin(() => runFields(value, kind, 0));
+}
+
+function runFields<T>(value: unknown, kind: "run" | "scoring" | "result", depth: number): T {
+  if (depth > ALIAS_DEPTH) throw new HueApiError();
+  if (Array.isArray(value)) return value.map((item) => runFields(item, kind, depth + 1)) as T;
   if (value === null || typeof value !== "object") return value as T;
   const result: Record<string, unknown> = { ...(value as Record<string, unknown>) };
   for (const key of runResponseEnvelopes) {
-    if (Object.hasOwn(result, key)) result[key] = productRunFields(result[key], kind);
+    if (Object.hasOwn(result, key)) result[key] = runFields(result[key], kind, depth + 1);
   }
   for (const key of ["evaluation", "scoring"] as const) {
-    if (Object.hasOwn(result, key)) result[key] = productRunFields(result[key], "scoring");
+    if (Object.hasOwn(result, key)) result[key] = runFields(result[key], "scoring", depth + 1);
   }
   const identityAlias: readonly [string, string] =
     kind === "result" ? ["runId", "scoringId"] : ["experimentId", "runId"];
