@@ -6,14 +6,15 @@ const failing = (message: string) => () => Promise.reject(new Error(message));
 
 test("a command whose peer is not installed names it and how to install it", async () => {
   // Node's resolution error for a bare peer, and Bun's for a scoped one.
-  const ajv = await loadCommand(
+  const ai = await loadCommand(
     "eval",
-    failing("Cannot find package 'ajv' imported from /app/node_modules/@hue-run/sdk/dist/x.js"),
+    failing("Cannot find package 'ai' imported from /app/node_modules/@hue-run/sdk/dist/x.js"),
   ).catch((error: unknown) => error);
-  expect(ajv).toBeInstanceOf(MissingPeerError);
-  expect(ajv).toMatchObject({ command: "eval", peer: "ajv", range: pkg.peerDependencies.ajv });
-  expect((ajv as Error).message).toBe(
-    `hue eval needs ajv, a peer dependency of @hue-run/sdk that this project has not installed. Install it with: npm install "ajv@${pkg.peerDependencies.ajv}" (or bun add, pnpm add or yarn add with the same argument)`,
+  expect(ai).toBeInstanceOf(MissingPeerError);
+  expect(ai).toMatchObject({ command: "eval", peer: "ai", range: pkg.peerDependencies.ai });
+  expect(ai).toHaveProperty(
+    "message",
+    `hue eval needs ai, a peer dependency of @hue-run/sdk that this project has not installed. Install it with: npm install "ai@${pkg.peerDependencies.ai}" (or bun add, pnpm add or yarn add with the same argument)`,
   );
   const api = await loadCommand(
     "mcp",

@@ -8,6 +8,13 @@ refuses to publish a version without a matching entry below.
 
 ## @hue-run/sdk (TypeScript)
 
+### [0.31.1] - 2026-12-03
+
+#### Fixed
+
+- Installing `@hue-run/sdk` now installs Ajv so `builtins.jsonSchema` can score output locally
+  without a separate dependency install.
+
 ### [0.31.0] - 2026-12-02
 
 #### Breaking
