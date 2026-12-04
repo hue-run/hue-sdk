@@ -275,23 +275,40 @@ run(
   ["install", "--registry=https://registry.npmjs.org", "--no-audit", "--no-fund"],
   minimal,
 );
-run(
-  process.execPath,
-  [
-    "--input-type=module",
-    "-e",
-    `
+// Use a module file so the schema worker can inherit Node's flags.
+await writeFile(
+  join(minimal, "installed.mjs"),
+  `
   import { strict as assert } from "node:assert";
+  import { createRequire } from "node:module";
   await import("@hue-run/sdk");
   await import("@hue-run/sdk/managed");
   const setup = await import("@hue-run/sdk/setup");
   const environment = await import("@hue-run/sdk/environment");
   assert.equal(typeof environment.createEnvironmentClient, "function");
   assert.equal(typeof setup.transitionSetup, "function");
+  const { builtins, scoreLocally } = await import("@hue-run/sdk/evals");
+  const require = createRequire(import.meta.url);
+  const sdkRequire = createRequire(require.resolve("@hue-run/sdk"));
+  assert.equal(require("@hue-run/sdk/evals").scoreLocally, scoreLocally);
+  assert.equal(sdkRequire.cache[sdkRequire.resolve("ajv/dist/2020.js")], undefined);
+  const definition = builtins.jsonSchema({
+    type: "object",
+    required: ["ok"],
+    properties: { ok: { type: "boolean" } },
+  });
+  for (const [output, passed] of [[{ ok: true }, true], [{ ok: "true" }, false]]) {
+    const score = await scoreLocally(
+      { definition },
+      { inputs: {}, output, hasOutput: true, hasExpected: false },
+    );
+    assert.equal(score.state, "scored", JSON.stringify(score));
+    assert.deepEqual(score.metrics, [{ name: "match", value: passed, passed }]);
+  }
+  console.log("json-schema: SDK-only install scores valid and invalid output under Node");
 `,
-  ],
-  minimal,
 );
+run(process.execPath, ["installed.mjs"], minimal);
 // zod is a dependency, so `npx @hue-run/sdk eval` needs no second package.
 const evalHelp = spawnSync(
   process.execPath,
@@ -1024,43 +1041,6 @@ if (typeof zlib.zstdCompressSync === "function") {
     );
   console.log("world: installed hue world create and run work under Node");
 }
-// Evaluation/simulation users install the optional validation peer. Ajv remains separately
-// optional: without it the JSON Schema scorer reports a typed error instead of crashing.
-const evaluation = join(destination, "evaluation-consumer");
-await mkdir(evaluation);
-await writeFile(
-  join(evaluation, "package.json"),
-  JSON.stringify({
-    private: true,
-    type: "module",
-    dependencies: { "@hue-run/sdk": packageSpec },
-  }),
-);
-run(
-  "npm",
-  ["install", "--registry=https://registry.npmjs.org", "--no-audit", "--no-fund"],
-  evaluation,
-);
-run(
-  process.execPath,
-  [
-    "--input-type=module",
-    "-e",
-    `
-  import { strict as assert } from "node:assert";
-  import { createRequire } from "node:module";
-  const { builtins, scoreLocally } = await import("@hue-run/sdk/evals");
-  const score = await scoreLocally(
-    { definition: builtins.jsonSchema({ type: "string" }) },
-    { inputs: {}, output: "text", hasOutput: true, hasExpected: false },
-  );
-  assert.equal(score.state, "error");
-  assert.equal(score.error.type, "SchemaValidatorUnavailable");
-  assert.equal(createRequire(import.meta.url)("@hue-run/sdk/evals").scoreLocally, scoreLocally);
-`,
-  ],
-  evaluation,
-);
 // AI SDK 6 accepts zod 3; the SDK uses its own patched zod without upgrading the application's.
 const ai6Zod3Evaluation = join(destination, "ai6-zod3-evaluation-consumer");
 await mkdir(ai6Zod3Evaluation);
@@ -1084,12 +1064,9 @@ run(
   ["install", "--registry=https://registry.npmjs.org", "--no-audit", "--no-fund"],
   ai6Zod3Evaluation,
 );
-run(
-  process.execPath,
-  [
-    "--input-type=module",
-    "-e",
-    `
+await writeFile(
+  join(ai6Zod3Evaluation, "installed.mjs"),
+  `
   import { strict as assert } from "node:assert";
   import { createRequire } from "node:module";
   const applicationRequire = createRequire(import.meta.url);
@@ -1105,12 +1082,11 @@ run(
     { definition: builtins.jsonSchema({ type: "string" }) },
     { inputs: {}, output: "text", hasOutput: true, hasExpected: false },
   );
-  assert.equal(score.state, "error");
-  assert.equal(score.error.type, "SchemaValidatorUnavailable");
+  assert.equal(score.state, "scored", JSON.stringify(score));
+  assert.deepEqual(score.metrics, [{ name: "match", value: true, passed: true }]);
 `,
-  ],
-  ai6Zod3Evaluation,
 );
+run(process.execPath, ["installed.mjs"], ai6Zod3Evaluation);
 await mkdir(join(ai6Zod3Evaluation, "tests"));
 const ai6Zod3Tsconfig = JSON.parse(await readFile(join(source, "tsconfig.json"), "utf8"));
 ai6Zod3Tsconfig.compilerOptions.lib = ["esnext"];

@@ -163,7 +163,7 @@ Frozen dataset inputs/references already exist on Hue. Their presence is indepen
 
 ## Local scorers
 
-Built-ins execute exact typed JSON equality, string inclusion (with pinned case sensitivity), and JSON Schema draft 2020-12 via pinned Ajv. Exact/includes skip absent references; includes skips non-string operands. Object key order does not affect exact match; array order and scalar types do.
+Built-ins execute exact typed JSON equality, string inclusion (with pinned case sensitivity), and JSON Schema draft 2020-12 via Ajv, which installs with the SDK. Exact/includes skip absent references; includes skips non-string operands. Object key order does not affect exact match; array order and scalar types do.
 
 JSON Schema compilation and validation run in an isolated worker with a default 2-second deadline (`schemaTimeoutMillis:100..60000`), terminated before returning a timeout error. No remote schema loading, custom formats, coercion or default insertion is enabled. Compilation errors are errors, not failed quality scores. Worker startup time counts toward the deadline. This is an execution bound, not a general security sandbox. Schema registration also enforces the server's supported schema subset. Ajv documents [draft 2020-12 support](https://ajv.js.org/json-schema.html) and [schema/regular-expression security considerations](https://ajv.js.org/security.html).
 
@@ -229,6 +229,11 @@ The runner saves a starting marker before `start`, and a running marker before i
 After a target completes and local scoring finishes, the runner saves the allowed completion/result payloads before uploading. Network/API errors leave those payloads and stable keys available for another call to `runExperiment` with the same directory. Make that call within Hue's replay window. Hue's scheduled sweep, or the run's own `finish`, settles an attempt still started ten minutes after its World ended. With no World, `finish` settles it a day after it started and the sweep three days after. For a run a local agent claimed (`runLocalAgent`), the window after the World ended is an hour for `finish` and three days for the sweep. Past the window, the saved completion is refused with `409` `client_abandoned`, its target output is lost and the case must run again in a new experiment. Saved receipt IDs prevent duplicate result writes. An output beyond what Hue stores for one case (200,000 bytes of JSON, 20,000 values or 32 levels of nesting) is that case's own failure: the case completes as `error` with the error type `OutputTooLarge` (and, when result content is persisted, a message naming the bound), no output is stored and the other cases keep running; return a large result as a generated file instead. Output that is not JSON (a cycle, a class instance, a non-finite number) raises `OutcomeSerializationError` with the execution ID. The output is checked as it is read, and the first value that is not JSON or past the value or nesting bound decides which; the byte bound is checked last, so an output past it that also holds a value that is not JSON raises `OutcomeSerializationError`, and one too long for the runtime to serialize is refused before it is serialized. `OutcomeSerializationError` never relabels the target as failed or invokes it again. Scoring/upload failures never change target state.
 
 A crash between target completion and saving its permitted result still leaves an uncertain outcome; metadata-only mode intentionally cannot reconstruct discarded output. Export acknowledgement is saved separately. If required telemetry export was not acknowledged, a fresh empty exporter is not evidence of prior receipt: automatic completion is refused. Inspect/export the original trace or use the low-level completion API with an explicit omission policy; do not rerun a known completed target to manufacture telemetry. API completion/results retain their own idempotency guarantees for explicit recovery.
+
+To recover completed executions from Hue, call `runExperiment` with the original `experimentId`
+and a fresh private checkpoint directory. Each recovered execution needs a saved subject. The
+runner returns existing result IDs and computes missing local scores in the original scoring run.
+If Hue already recorded the finish time, the runner returns the report after recovery.
 
 Concurrent flush calls each perform a fresh serialized drain. Because OTLP partial responses do not identify rejected records, any export failure during a case prevents the runner from acknowledging that case's required evidence, including a failure already surfaced by another concurrent flush. This deliberately favors explicit recovery over accepting possibly incomplete evidence.
 
@@ -315,8 +320,10 @@ candidate. `maxRuns` counts runs that settled either way. Inside a run, one case
 does not stop the cases beside it; a failure every case would share (Hue not answering or
 refusing, telemetry not accepted, a world that could not be sealed) stops new cases from
 starting until the run resumes. Each world's lifetime is `worldTtlSeconds` (the server's default
-is an hour): a target still running past it is told through `context.signal`, its case ends as
-an `error` of type `TargetTimeout` and the world is sealed abandoned. Public package acceptance
+is an hour). The runner allows a five-second margin for in-flight work and clock skew, then aborts
+`context.signal` for an active target. If the World handoff arrives after that margin, the runner
+ends the case at startup. In both cases the execution ends with
+`TargetTimeout` and the runner asks Hue to seal the world as abandoned. Public package acceptance
 proves this lifecycle against local fixtures; exact installed-registry-package to hosted-facade
 acceptance remains a post-publication Fern gate.
 

@@ -29,6 +29,19 @@ with Hue(api_key=os.environ["HUE_API_KEY"], capture_content=True) as hue:
 
 The [evaluation guide](https://docs.hue.run/evaluations/first-evaluation) covers creating datasets and scorers before running an experiment.
 
+## Run each case more than once
+
+An agent can pass a case once and fail it the next time. Create the experiment with `repetitions` (1 to 10) and `run_experiment` runs every case that many times inside the one experiment, each repetition its own execution with its own retries and checkpoint:
+
+```python
+experiment = client.create_experiment(
+    idempotency_key="nightly-2026-12-02", name="Nightly", dataset_version_id=version_id,
+    scorer_version_ids=[scorer_version_id], config={}, repetitions=5,
+)
+```
+
+The target sees which run it is in `context.repetition` (1 to `context.repetitions`), and `report.executions` lists each completed repetition with its case, execution and subject. Hue's run page shows each case's passes out of the repetitions, how many cases passed every time and which are inconsistent; [Run each case more than once](https://docs.hue.run/evaluations/run-your-agent#run-each-case-more-than-once) covers reading it. Without `repetitions`, each case runs once, exactly as before.
+
 ## Client and definitions
 
 `EvaluationClient(api_key=..., timeout_seconds=10, max_attempts=4)` uses the same project service key as telemetry and defaults to `https://app.hue.run`. Every request carries `X-Hue-World-Reference: 1`, which Hue requires to read a case built from a trace and pinned to a user World. Set `base_url` to override the origin for another Hue deployment; `EvaluationClient(base_url, api_key)` remains supported. Its methods cover dataset creation/versioning/cases/freezing, scorer creation/publication, experiment creation/start/completion/finish, evaluation runs/subjects/results, and hosted judge job submission/list/get/cancel/budget reads. Python method arguments use snake_case; response dictionaries and `complete_execution` payloads retain the documented HTTP camelCase fields. Reads are paged with `after`/`limit`. A read, an update that sets given fields (`update_dataset`, `update_scorer`, `update_experiment` and their product-named forms) or a mutation the server deduplicates by the `idempotencyKey` in its body (experiment creation, start, completion and finish, result and judge-job writes) is sent again after a connection failure, a timeout or a 408 or 5xx without `Retry-After`, up to `max_attempts` (default 4) times with a jittered backoff, so one lost acknowledgement does not surface; `is_transient_api_error` names those failures. Any other mutation is sent once: retain the `idempotency_key` you would send when retrying an experiment or result write yourself. Whatever the method, a request Hue refused before acting on it with HTTP 429 or 503 and a `Retry-After` of at most 5 seconds is sent again after that wait, up to four times; a longer wait is the caller's error at once, with `retry_after_seconds`. HTTP failures expose only status and Hue's `X-Hue-Diagnostic` code (`diagnostic`), with no server body, key or content in the error.

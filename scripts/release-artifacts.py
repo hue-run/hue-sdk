@@ -18,8 +18,8 @@ from urllib.request import Request, urlopen
 SETUP_PARSER = "@babel/parser"
 SETUP_PARSER_VERSION = "7.29.9"
 SETUP_PARSER_MODULE = "package/dist/setup/source.js"
-# zod is loaded only by the evals and CLI entry points; tracing never imports it.
-EVAL_CONTRACTS = "zod"
+# Evaluation entry points use Zod for contracts and Ajv for schema scoring.
+EVAL_DEPENDENCIES = {"ajv", "zod"}
 
 
 def javascript_tokens(source: str) -> list[tuple[str, str]]:
@@ -369,9 +369,7 @@ def inspect(path: Path, language: str, version: str) -> None:
         assert metadata.get("license") not in (None, "UNLICENSED")
         assert metadata.get("publishConfig", {}).get("access") == "public"
         dependencies = metadata.get("dependencies", {})
-        core = sorted(
-            name for name in dependencies if name not in (SETUP_PARSER, EVAL_CONTRACTS)
-        )
+        core = sorted(set(dependencies) - EVAL_DEPENDENCIES - {SETUP_PARSER})
         assert all(
             name.startswith("@opentelemetry/") or name == "@vercel/functions"
             for name in core

@@ -26,6 +26,15 @@ def _tag_names(tags: list[str]) -> list[str]:
     return tags
 
 
+def _repetition(value: int | None, name: str) -> int:
+    """A repetition count or number, 1 to 10; ``None`` means 1."""
+    if value is None:
+        return 1
+    if type(value) is not int or not 1 <= value <= 10:
+        raise ValueError(f"{name} must be an integer from 1 to 10.")
+    return value
+
+
 def _tagged(tags: list[str] | None) -> dict[str, Any]:
     return {} if tags is None else {"tags": _tag_names(tags)}
 
@@ -780,7 +789,12 @@ class EvaluationClient:
         scorer_version_ids: list[str],
         config: Any,
         tags: list[str] | None = None,
+        repetitions: int | None = None,
     ) -> dict[str, Any]:
+        """Creates an experiment. ``repetitions`` (1 to 10) runs each case that many times in the
+        one experiment, each run its own execution; omitted or 1, each case runs once and the
+        field is not sent, so servers without repetitions accept the request."""
+        count = _repetition(repetitions, "repetitions")
         return self._request(
             "POST",
             "/experiments",
@@ -791,6 +805,7 @@ class EvaluationClient:
                 "scorerVersionIds": [uuid(i) for i in scorer_version_ids],
                 "config": config,
                 **_tagged(tags),
+                **({"repetitions": count} if count > 1 else {}),
             },
         )
 
@@ -815,8 +830,16 @@ class EvaluationClient:
             "GET", f"/experiments/{uuid(experiment_id)}/items{self._page(after, limit)}"
         )
 
-    def get_experiment_case(self, experiment_id: str, case_id: str) -> dict[str, Any]:
-        return self._request("GET", f"/experiments/{uuid(experiment_id)}/items/{uuid(case_id)}")
+    def get_experiment_case(
+        self, experiment_id: str, case_id: str, *, repetition: int = 1
+    ) -> dict[str, Any]:
+        """Reads one frozen case of an experiment, with run variables rendered for
+        ``repetition`` (1, the default, for an experiment that runs each case once)."""
+        count = _repetition(repetition, "repetition")
+        query = f"?repetition={count}" if count > 1 else ""
+        return self._request(
+            "GET", f"/experiments/{uuid(experiment_id)}/items/{uuid(case_id)}{query}"
+        )
 
     def start_execution(
         self,
@@ -827,14 +850,20 @@ class EvaluationClient:
         trace_external_id: str | None = None,
         previous_execution_id: str | None = None,
         allow_uncertain_retry: bool = False,
+        repetition: int | None = None,
     ) -> dict[str, Any]:
+        """Starts an execution of a case. ``repetition`` names which run of the case this is, 1
+        to the experiment's ``repetitions``; each repetition keeps its own attempts. Omitted or
+        1, the field is not sent."""
         if type(allow_uncertain_retry) is not bool:
             raise TypeError("allow_uncertain_retry must explicitly be a boolean.")
+        count = _repetition(repetition, "repetition")
         return self._request(
             "POST",
             f"/experiments/{uuid(experiment_id)}/items/{uuid(case_id)}/start",
             {
                 "idempotencyKey": idempotency_key,
+                **({"repetition": count} if count > 1 else {}),
                 **({"traceExternalId": trace_external_id} if trace_external_id is not None else {}),
                 **(
                     {"previousExecutionId": uuid(previous_execution_id)}
@@ -921,7 +950,10 @@ class EvaluationClient:
         evaluator_version_ids: list[str],
         config: Any,
         tags: list[str] | None = None,
+        repetitions: int | None = None,
     ) -> dict[str, Any]:
+        """Creates a run; ``repetitions`` as for ``create_experiment``."""
+        count = _repetition(repetitions, "repetitions")
         return _product_run_fields(
             self._request(
                 "POST",
@@ -933,6 +965,7 @@ class EvaluationClient:
                     "evaluatorVersionIds": [uuid(i) for i in evaluator_version_ids],
                     "config": config,
                     **_tagged(tags),
+                    **({"repetitions": count} if count > 1 else {}),
                 },
             ),
             "run",
@@ -954,8 +987,10 @@ class EvaluationClient:
             self.list_experiment_items(run_id, after=after, limit=limit), "run"
         )
 
-    def get_run_case(self, run_id: str, case_id: str) -> dict[str, Any]:
-        return _product_run_fields(self.get_experiment_case(run_id, case_id), "run")
+    def get_run_case(self, run_id: str, case_id: str, *, repetition: int = 1) -> dict[str, Any]:
+        return _product_run_fields(
+            self.get_experiment_case(run_id, case_id, repetition=repetition), "run"
+        )
 
     def start_run_execution(
         self,
@@ -966,6 +1001,7 @@ class EvaluationClient:
         trace_external_id: str | None = None,
         previous_execution_id: str | None = None,
         allow_uncertain_retry: bool = False,
+        repetition: int | None = None,
     ) -> dict[str, Any]:
         return _product_run_fields(
             self.start_execution(
@@ -975,6 +1011,7 @@ class EvaluationClient:
                 trace_external_id=trace_external_id,
                 previous_execution_id=previous_execution_id,
                 allow_uncertain_retry=allow_uncertain_retry,
+                repetition=repetition,
             ),
             "run",
         )

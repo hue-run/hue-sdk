@@ -8,6 +8,27 @@ refuses to publish a version without a matching entry below.
 
 ## @hue-run/sdk (TypeScript)
 
+### [0.31.3] - 2026-12-03
+
+#### Fixed
+
+- `runExperiment` returns the recovered report when Hue has already finished the experiment.
+  A fresh checkpoint reuses the saved finish time instead of sending a new finish request.
+
+### [0.31.2] - 2026-12-03
+
+#### Fixed
+
+- The evaluation runner skips target startup when a World creation response arrives after its
+  deadline and five-second margin. The case records `TargetTimeout`.
+
+### [0.31.1] - 2026-12-03
+
+#### Fixed
+
+- Installing `@hue-run/sdk` now installs Ajv so `builtins.jsonSchema` can score output locally
+  without a separate dependency install.
+
 ### [0.31.0] - 2026-12-02
 
 #### Breaking
@@ -32,9 +53,9 @@ refuses to publish a version without a matching entry below.
   `Pass rate 80% (4/5) · 0 of 1 case passed every repetition`. A case passes when every
   repetition passes, or at least `--min-pass-rate <r>` of them. `--json`, `--baseline` and
   `--check` read the repetitions. `--worker` and `--ci` refuse `--repeat`. `--repeat` needs a
-  Hue release that runs repetitions, which is not out yet; until then Hue refuses the run and
-  the CLI prints `This Hue server does not support --repeat`. A run without `--repeat` is
-  unaffected.
+  Hue release that runs repetitions, which Hue Cloud runs since 2026-12-02; an older deployment
+  refuses the run and the CLI prints `This Hue server does not support --repeat`. A run without
+  `--repeat` is unaffected.
 - `createExperiment` takes `repetitions`, and so does a `pins` definition of `runSimulation`.
   `runExperiment` runs each case once per repetition within `concurrency`, gives the target
   `repetition` and `repetitions`, and reports each completed execution in `report.executions`.
@@ -2242,10 +2263,25 @@ No registry release is claimed until publication and registry acceptance complet
 
 ## hue-run (Python)
 
-### Unreleased
+### [0.16.0] - 2026-12-02
 
 #### Added
 
+- `run_experiment` runs an experiment that repeats its cases: every case runs once per
+  repetition inside the one experiment, each repetition its own execution with its own retry
+  chain, checkpoint and files. `TargetContext` gains `repetition` and `repetitions`, the case
+  span carries `hue.case.repetition`, and `RunnerReport.executions` lists each completed
+  `RunnerExecution` (case, repetition, execution and subject). A repetition after the first
+  keeps its checkpoint apart (`case-<id>-r<k>`), so checkpoints of runs without repetitions
+  resume unchanged. Against a server that does not report each repetition's execution,
+  `run_experiment` refuses a repeated experiment before starting anything.
+- `create_experiment(repetitions=)` and `create_run(repetitions=)` (1 to 10) create such an
+  experiment, as `hue eval --repeat` does from the TypeScript CLI. `start_execution(repetition=)`,
+  `start_run_execution(repetition=)`, `get_experiment_case(repetition=)` and
+  `get_run_case(repetition=)` name the repetition.
+- **Wire** Creating an experiment sends `repetitions`, a start sends `repetition` and a case read
+  sends `?repetition=` only when the value is above 1, so requests of runs without repetitions are
+  unchanged and older servers accept them.
 - `agent_environment` sets `HUE_WORLD_EXPIRES_AT` to the world's `expiresAt` (RFC 3339), until
   when the world token is valid, unless the world's `env` names it. A value inherited from the
   parent is replaced like the other `HUE_WORLD_*` variables.

@@ -26,6 +26,7 @@ Preconditions:
 - **TypeScript.** `cd packages/sdk-typescript && bun test tests/evals.test.ts -t "<behavior>"`. The whole file is 42 tests in about 17 s. Related files: `attempt`, `checkpoint-lock`, `files`, `verdicts`, `scorer-publication`, `local-worker`.
 - **Judge budget.** `cd packages/sdk-typescript && bun test tests/evals.test.ts -t "judge budget"`. Expected: `getJudgeBudget()` returns the organization's monthly AI budget (`organizationBudget`) unchanged, `null` when the server has none, and an older server's response without it.
 - **Upload handoff.** `cd packages/sdk-typescript && bun test tests/cli-eval-direct.test.ts -t "hosted judge.*handoff"`. Expected: a failed initial checkpoint write, a failed attempt marker and an interrupted worker acknowledgment resume the original uploaded outputs without invoking the agent again. Uses synthetic loopback receivers.
+- **World deadline.** `cd packages/sdk-typescript && bun test tests/local-worker.test.ts -t "world's deadline|World handoff received"`. Expected: a running target receives the abort signal at the deadline plus its margin, and a handoff that arrives after the margin records `TargetTimeout` without calling the target.
 - **Python.** `cd packages/sdk-python && uv run --frozen --all-groups pytest tests/test_evaluations.py -q -k product_registry`. Expected: selected tests pass in about 1 s.
 - **World reference.** `cd packages/sdk-typescript && bun test tests/files.test.ts tests/environment-files.test.ts -t "registrations declare|declared only with an environment target|registers the capability"` and `cd packages/sdk-python && uv run --frozen --all-groups pytest tests/test_evaluations.py -q -k keep_distinct_ids`. Expected: `registeredCapabilities` with `target` returns `environment:v1` and `world-model-reference:v1`, refuses the latter without `target`; the Python receiver sees `X-Hue-World-Reference: 1`. `tests/evals.test.ts` asserts the header on every TypeScript client request. Model-reference cases: `bun test tests/cli-eval-direct.test.ts tests/local-worker.test.ts -t "model reference|reference cases"`. Expected: `--check` reports `mode: simulation, worldCases: 1`; the command worker and `runLocalAgent` create one World per reference case whose create body has `executionId` and no `environmentVersionId`.
 
@@ -39,9 +40,10 @@ from a different manifest. The npm verifier and installed Python release consume
 tests against archives. Shared runners default to 20 and accept positive safe integer concurrency;
 automatic recovery never repeats an uncertain world-backed target.
 Terminal executions with a saved subject resume scoring in the original scoring run from a
-fresh checkpoint directory. Run `pytest tests/test_evaluations.py -k remote_completion` to
-prove that missing scores are restored and existing result receipts are preserved without
-calling the target again.
+fresh checkpoint directory. TypeScript: `bun test tests/evals.test.ts -t "fresh checkpoint recovers"`
+recovers the original subjects and scores of an already-finished experiment with one finish
+request across both calls. Python: `pytest tests/test_evaluations.py -k remote_completion` checks
+recovery of missing scores and preservation of existing result receipts.
 
 - The stub does not implement evaluation routes; a script that calls `EvaluationClient` against it fails. Use the test receivers.
 - A live run against a real Hue project needs a maintainer's project key and is not part of PR verification.

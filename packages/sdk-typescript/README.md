@@ -560,8 +560,8 @@ the Langfuse project's own keys (`LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, a
 `HUE_API_KEY`:
 
 ```sh
-npx -y @hue-run/sdk@0.31.0 import langfuse --env-path .env.langfuse --from 2026-01-01 --dry-run
-npx -y @hue-run/sdk@0.31.0 import langfuse --env-path .env.langfuse --from 2026-01-01 --media
+npx -y @hue-run/sdk@0.31.3 import langfuse --env-path .env.langfuse --from 2026-01-01 --dry-run
+npx -y @hue-run/sdk@0.31.3 import langfuse --env-path .env.langfuse --from 2026-01-01 --media
 ```
 
 - It reads Langfuse Cloud and self-hosted v4 through the Observations API v2, and self-hosted v3
@@ -1363,14 +1363,9 @@ conditions only. Use Hue's UI to inspect captured values and redaction.
 
 ## Dependencies
 
-The tracing core depends only on official `@opentelemetry/*` packages and `zod`, which the
-`@hue-run/sdk/evals` entry point and `hue eval` use for their bounded runtime contracts and which
-installs with the SDK. JSON Schema scoring also uses `ajv`, an optional peer loaded inside a worker only when `builtins.jsonSchema` scores a case; without it that scorer
-reports `SchemaValidatorUnavailable`. Install it when you use that scorer:
-
-```bash
-npm install ajv
-```
+The tracing core uses `@opentelemetry/*` packages and `@vercel/functions`. The SDK also installs
+Zod for the runtime contracts in `@hue-run/sdk/evals` and `hue eval`. When `builtins.jsonSchema`
+scores a case, it loads the included Ajv dependency inside a worker.
 
 See [THIRD_PARTY_NOTICES.md](https://github.com/hue-run/hue-sdk/blob/main/THIRD_PARTY_NOTICES.md) for licenses.
 

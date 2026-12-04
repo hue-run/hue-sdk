@@ -30,7 +30,7 @@ export const builtins = {
     entry: "hue.includes.v1",
     config: { caseSensitive },
   }),
-  /** The output satisfies a JSON Schema (draft 2020-12), validated with the optional `ajv` peer in a worker. */
+  /** The output satisfies a JSON Schema (draft 2020-12), validated with Ajv in a worker. */
   jsonSchema: (schema: JsonValue): ScorerDefinition => ({
     kind: "builtin",
     entry: "hue.json_schema.v1",
@@ -60,7 +60,7 @@ export function defineLocalScorer(options: {
   };
 }
 
-/** ajv is an optional peer dependency: only JSON Schema scoring loads it, inside a worker. */
+/** JSON Schema scoring loads Ajv inside a worker. */
 function schemaValidatorAvailable(): boolean {
   try {
     createRequire(import.meta.url).resolve("ajv/dist/2020.js");
@@ -76,7 +76,7 @@ function schemaScore(schema: JsonValue, output: JsonValue, timeoutMillis: number
       state: "error",
       error: {
         type: "SchemaValidatorUnavailable",
-        message: "JSON Schema scoring requires the optional ajv peer dependency: npm install ajv",
+        message: "The SDK could not resolve its Ajv dependency for JSON Schema scoring",
       },
     });
   return new Promise((resolve) => {

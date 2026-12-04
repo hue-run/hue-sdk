@@ -50,10 +50,12 @@ class ArchiveGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             release.inspect(self.archive(folder), "typescript", "1.2.3")
 
-    def test_allows_vercel_functions_without_other_runtime_dependencies(self):
+    def test_allows_reviewed_runtime_dependencies(self):
         dependencies = {
             "@opentelemetry/core": "2.12.0",
             "@vercel/functions": "3.9.7",
+            "ajv": "8.20.0",
+            "zod": "4.6.7",
         }
         with tempfile.TemporaryDirectory() as folder:
             release.inspect(
@@ -65,6 +67,7 @@ class ArchiveGateTests(unittest.TestCase):
                 "unknown-runtime",
                 "@vercel/other",
                 "@vercel/functions-extra",
+                "ajv-extra",
             ):
                 with (
                     self.subTest(dependency=unexpected),
@@ -265,7 +268,7 @@ class ArchiveGateTests(unittest.TestCase):
                         "1.2.3",
                     )
 
-    def test_preserves_existing_bounded_core_dynamic_builtin_and_optional_peer_loaders(
+    def test_preserves_existing_bounded_core_dynamic_builtin_and_package_loaders(
         self,
     ):
         with tempfile.TemporaryDirectory() as folder:
@@ -276,7 +279,7 @@ class ArchiveGateTests(unittest.TestCase):
                         "package/dist/index.js": b'export { transport } from "./transport.js";',
                         "package/dist/transport.js": b'export async function transport(protocol) { return import(protocol === "https:" ? "node:https" : "node:http"); }',
                         "package/dist/ai-sdk.js": b'import { createRequire } from "node:module"; export const metadata = createRequire(import.meta.url)("ai/package.json");',
-                        "package/dist/evals/scorers.js": b'import { createRequire } from "node:module"; export const optional = createRequire(import.meta.url).resolve("ajv/dist/2020.js");',
+                        "package/dist/evals/scorers.js": b'import { createRequire } from "node:module"; export const validator = createRequire(import.meta.url).resolve("ajv/dist/2020.js");',
                         "package/dist/cli/eval.js": b'import { pathToFileURL } from "node:url"; import { resolve } from "node:path"; export async function load(path) { return import(pathToFileURL(path).href); } export async function loadScorer(projectDirectory, path) { return import(pathToFileURL(resolve(projectDirectory, path)).href); }',
                     },
                 ),
@@ -311,7 +314,6 @@ class ArchiveGateTests(unittest.TestCase):
                 {"name": "@another-org/sdk"},
                 {"license": "UNLICENSED"},
                 {"scripts": {"postinstall": "some-command"}},
-                {"dependencies": {"ajv": "8.20.0"}},
             ):
                 with self.subTest(change=change), self.assertRaises(AssertionError):
                     release.inspect(

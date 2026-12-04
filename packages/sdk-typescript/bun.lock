@@ -14,6 +14,7 @@
         "@opentelemetry/sdk-logs": "0.223.0",
         "@opentelemetry/sdk-trace": "2.12.0",
         "@vercel/functions": "3.10.6",
+        "ajv": "8.20.0",
         "zod": "^4.6.6",
       },
       "devDependencies": {
@@ -23,7 +24,6 @@
         "@types/bun": "1.4.4",
         "@types/node": "26.6.5",
         "ai": "7.0.153",
-        "ajv": "8.20.0",
         "protobufjs": "8.8.1",
         "typescript": "7.0.2",
       },
@@ -31,12 +31,10 @@
         "@ai-sdk/otel": "^1.0.0",
         "@opentelemetry/api": "^1.9.1",
         "ai": "^6.0.0 || ^7.0.0",
-        "ajv": "^8.17.0",
       },
       "optionalPeers": [
         "@ai-sdk/otel",
         "ai",
-        "ajv",
       ],
     },
   },
