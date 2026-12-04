@@ -515,7 +515,8 @@ and configure it with the subscription's signing secret. Point the bot's outgoin
 client at the instance's `HUE_SIM_SLACK_WEB_API_URL`, with `HUE_WORLD_TOKEN` as its bot token.
 `--forward-to` names one HTTP receiver. If your bot serves commands or interactions at separate
 paths, route those requests through that receiver before invoking the relevant bot handler.
-Socket Mode does not receive these HTTP deliveries.
+Socket Mode bots use the [standalone Slack Socket Mode bridge](../../examples/slack-socket-mode/README.md)
+for Events API events, slash commands, button clicks, and modal submissions.
 
 `--forward-to` must name this machine: `localhost`, a `.localhost` name or a loopback address, and a
 name is refused unless every address it resolves to is a loopback address. `--allow-remote-forward`
