@@ -1304,8 +1304,8 @@ for example `refund: 3/5 -> 5/5 (improved)`; a run without repetitions counts as
 
 `--repeat` is part of the run's checkpoint identity, so an interrupted run resumes only with the
 same value; `--min-pass-rate` is not. `--worker` refuses `--repeat`, since Hue sets a launched
-run's repetitions, and so does `--ci`, whose `--trials` runs a selection several times. Without
-`--repeat`, the CLI sends and prints what it did before. A Hue deployment that does not support
+run's repetitions, and so does `--ci`, whose `--trials` repeats each case in one run the same way.
+Without `--repeat`, the CLI sends and prints what it did before. A Hue deployment that does not support
 repetitions refuses the run, and the CLI prints `This Hue server does not support --repeat`.
 
 The CLI requests the run's pinned `llm_judge` evaluators by default after outputs upload,
@@ -1599,11 +1599,18 @@ and scoring. Case and scoring timeouts are separate. SIGINT and SIGTERM request 
 cancellation; the saved remote deadline still applies after runner loss.
 
 To gate an agent whose answers vary between runs, set `trials` (an integer from 1 to 10, default
-1) or pass `--trials <n>`. The CLI then runs the selection that many times, one trial after another,
-so at most `concurrency` agent processes run at once. Each trial is an ordinary Hue run with its own
-URL and receipt, named `<name> · trial 2/3` (or `Trial 2/3` without a `name`). Later trials pin the
-eval set version and evaluator versions the first trial froze. With `baselineCommand`, each trial
-executes its own base run. `deadlineSeconds` covers all trials together, so raise it with `trials`.
+1) or pass `--trials <n>`. The CLI then creates one invocation whose run starts each case that many
+times, as its repetitions: each trial of a case is its own execution with its own retries and, for
+a world case, a fresh world. `concurrency` counts each trial of a case as one case, so at most
+`concurrency` agent processes run at once. Every trial uses the eval set version and evaluator
+versions the invocation froze, and `baselineCommand` executes one base run. `deadlineSeconds`
+covers all trials together, so raise it with `trials`.
+
+Trials need a Hue release that runs an invocation's repetitions, which is not out yet. Until then
+Hue refuses the invocation, and the CLI reports `This Hue server does not support --trials as one
+run` with exit code 2; it does not fall back to separate runs. One trial is unaffected. Hue refuses an invocation of more than 5,000
+executions (cases × trials), reported as
+`Cases × trials exceeds 5,000 executions; lower trials or select fewer cases`.
 
 ```json
 {
@@ -1618,28 +1625,31 @@ executes its own base run. `deadlineSeconds` covers all trials together, so rais
 `minPassRate` (or `--min-pass-rate <r>`, from 0 to 1, default 1) sets the share of trials each
 case must pass. A case passes the gate when its passing trials divided by its scored trials meet
 the minimum, and every trial scored it. The default of 1 requires every trial of every case to
-pass. The CLI reads each case's outcome from the trial's receipt:
+pass. The CLI reads each case's outcome in each trial from the run's receipt, whose results name
+their `repetition`:
 
-- In a `pass` receipt, every case passed.
-- In a `fail` receipt, a case failed when one of its scored results has a failing metric or misses
-  a `policy.thresholds` rule. It passed when every pinned evaluator has a result, every result is
-  `scored` or `not_applicable`, at least one is scored, and none fails.
-- Otherwise the trial did not score the case: a missing, pending, errored or inconclusive result,
-  or a receipt of `incomplete`, `error` or `cancelled`. As in a single run, such a case fails the
-  gate. It counts in neither the passes nor the scored trials.
+- In a `pass` receipt, every case passed every trial.
+- Otherwise a case failed a trial when one of its scored results for that trial has a failing
+  metric or misses a `policy.thresholds` rule. It passed when every pinned evaluator has a result
+  for that trial, every result is `scored` or `not_applicable`, at least one is scored, and none
+  fails.
+- Otherwise the trial did not score the case: a missing, pending, errored or inconclusive result.
+  As in a single run, such a case fails the gate. It counts in neither the passes nor the scored
+  trials.
 
-The gate also fails when a trial's `fail` receipt names no failing case, or when a trial fails a
-`baselineComparisons` rule. A trial receipt of `cancelled`, `error` or `incomplete` becomes the
-overall verdict, in that order. With one trial, the server receipt decides, as before, and
-`minPassRate` does not apply.
+The gate also fails when a `fail` receipt names no failing case, or when the run fails a
+`baselineComparisons` rule. A receipt of `cancelled`, `error` or `incomplete` becomes the overall
+verdict. Hue's own verdict passes only when every trial of every case passes, so below 1 the CLI
+can pass a run whose receipt says `fail`. With one trial, the request names no repetitions, the
+server receipt decides, as before, and `minPassRate` does not apply.
 
-Trials share one checkpoint directory. Rerunning the same configuration recovers every saved
-trial and starts only the missing ones; a trial that was interrupted keeps its cancelled receipt,
-so the rerun fails until you remove the checkpoint directory. `minPassRate` is not part of that
-identity: rerunning with another `--min-pass-rate` gates the saved receipts again without
-running the agent. Changing `trials` starts a separate group of runs in another checkpoint
-directory; with an explicit `--checkpoint-dir`, the CLI refuses the changed configuration.
-`hue eval status <run-id>` reads one trial's run. The GitHub Action reads
+Rerunning the same configuration recovers the saved invocation; a run that was interrupted keeps
+its cancelled receipt, so the rerun fails until you remove the checkpoint directory. `minPassRate`
+is not part of that identity: rerunning with another `--min-pass-rate` gates the saved receipt
+again without running the agent. Changing `trials` starts another run in another checkpoint
+directory; with an explicit `--checkpoint-dir`, the CLI refuses the changed configuration, and so
+it does for a directory where an earlier release saved its separate trial runs.
+`hue eval status <run-id>` reads the run with Hue's receipt and verdict. The GitHub Action reads
 `trials` and `minPassRate` from `hue.eval.json` and needs no other input.
 
 The report directory contains `results.json`, `junit.xml`, and `summary.md`, including setup and
@@ -1652,18 +1662,18 @@ are null when unavailable. Without a receipt, `verdict` is always null. Receipt 
 `baselineRunId`, `baselineReceiptId`, and `comparisons` containing each rule plus
 `candidateMean`, `baselineMean`, `passed`, and `caseIds`.
 
-With more than one trial, `invocationId`, `runId`, and `runUrl` are null, and `verdict` and
-`receipt` hold the CLI's trial gate instead of a server receipt. That `receipt` has
+With more than one trial, `invocationId`, `runId`, and `runUrl` name the one run, and `verdict`
+and `receipt` hold the CLI's trial gate instead of the server receipt. That `receipt` has
 `kind: "trials"`, `verdict`, `trials`, `minPassRate`, the overall `passRate` (passes over scored
 trials, or null), `reasons`, and `cases`. Each case lists `caseId`, `passes`, `scored`, `trials`,
 `passRate`, `passed`, and one `states` entry per trial (`passed`, `failed`, or `undecided`). A
-`trials` array lists each run's `trial` number, `invocationId`, `runId`, `runUrl`, `verdict`, and
-server `receipt`. `junit.xml` adds a `pass rate` test per case, failed when the case misses the
+`trials` array lists each `trial` number with the run's `invocationId`, `runId`, and `runUrl`, the
+trial's `verdict` (`pass` when every case passed it), and the server `receipt` with only that
+trial's `results`. `junit.xml` adds a `pass rate` test per case, failed when the case misses the
 gate, and names each result test `<evaluator version> · trial <n>`. `summary.md` shows a table of
-passes out of trials per case, the overall pass rate, and every run URL. Without `--json`, the
-CLI prints that summary to stderr. When a later trial is interrupted or errors, the top-level
-fields describe that trial's run, as they would for a single run, and `trials` lists it after the
-finished trials.
+passes out of trials per case, the overall pass rate, each trial's verdict, and the run URL.
+Without `--json`, the CLI prints that summary to stderr. When the run is interrupted or errors,
+the report describes it as a single run's, with the server receipt.
 
 Exit codes remain `0` for pass, `1` for failed, errored, or incomplete execution, `2` for
 configuration or authentication errors, and `130` for interruption. `--json` also prints the

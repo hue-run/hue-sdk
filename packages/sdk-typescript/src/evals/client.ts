@@ -1,3 +1,4 @@
+import { z } from "zod/v4";
 import { isLoopbackHost, validateOptions } from "../config.js";
 import type { ProjectConnection } from "../types.js";
 import { json, uuid, valueBounds } from "./json.js";
@@ -113,6 +114,60 @@ export class HueApiError extends Error {
         : "Hue API connection or response failed",
     );
     this.name = "HueApiError";
+  }
+}
+/** @internal A 400 or 422 whose JSON body said why Hue refused the request: its `error` and each
+ * issue's path and message. Read only where a caller tells refusals of one status apart. */
+export class HueRefusalError extends HueApiError {
+  constructor(
+    status: number,
+    /** The body's `error`, such as `Invalid request`. */
+    readonly reason: string | undefined,
+    /** The body's `issues`, each with its `path` and `message`. */
+    readonly issues: { path: (string | number)[]; message: string }[],
+    diagnostic?: string,
+  ) {
+    super(status, undefined, diagnostic);
+    this.name = "HueRefusalError";
+  }
+}
+const refusalBody = z.object({
+  error: z.string().max(1000).optional(),
+  issues: z
+    .array(
+      z.object({
+        path: z.array(z.union([z.string(), z.number()])).max(32),
+        message: z.string().max(1000),
+      }),
+    )
+    .max(100)
+    .default([]),
+});
+/** The reason of a 400 or 422 read from at most 64 KiB of its body, or undefined when it is
+ * another status or holds no such JSON. The body is always consumed or cancelled. */
+async function refusalOf(response: Response): Promise<z.infer<typeof refusalBody> | undefined> {
+  if (response.status !== 400 && response.status !== 422) {
+    await response.body?.cancel().catch(() => undefined);
+    return undefined;
+  }
+  const reader = response.body?.getReader();
+  if (!reader) return undefined;
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > 64 * 1024) return undefined;
+      chunks.push(value);
+    }
+    const parsed = refusalBody.safeParse(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+    return parsed.success ? parsed.data : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    await reader.cancel().catch(() => undefined);
   }
 }
 const TRANSIENT = new Set([408, 429, 500, 502, 503, 504]);
@@ -390,6 +445,8 @@ export class EvaluationClient {
     signal?: AbortSignal,
     /** Overrides the retry decision `retryable` takes from the method and body. */
     idempotent?: boolean,
+    /** Read a 400 or 422's JSON body into a {@link HueRefusalError}. */
+    readRefusal?: boolean,
   ): Promise<T> {
     signal =
       signal && this.signal ? AbortSignal.any([signal, this.signal]) : (signal ?? this.signal);
@@ -400,7 +457,7 @@ export class EvaluationClient {
     const attempts = retryable(method, body, idempotent) ? this.maxAttempts : 1;
     for (let attempt = 1; ; attempt++) {
       try {
-        return await this.requestOnce<T>(method, path, payload, signal);
+        return await this.requestOnce<T>(method, path, payload, signal, readRefusal);
       } catch (error) {
         // A refusal that carried `Retry-After` was already decided by `send`: sent again while
         // the wait was short, the caller's error when it was long. This loop covers the failures
@@ -431,6 +488,7 @@ export class EvaluationClient {
     path: string,
     payload: string | undefined,
     signal?: AbortSignal,
+    readRefusal?: boolean,
   ): Promise<T> {
     const response = await this.send(
       `${this.baseUrl}/api/v1${path}`,
@@ -449,7 +507,16 @@ export class EvaluationClient {
       signal,
     );
     if (!response.ok) {
-      await response.body?.cancel();
+      if (readRefusal) {
+        const refusal = await refusalOf(response);
+        if (refusal)
+          throw new HueRefusalError(
+            response.status,
+            refusal.error,
+            refusal.issues,
+            diagnosticOf(response),
+          );
+      } else await response.body?.cancel();
       throw new HueApiError(response.status, askedRetryAfter(response), diagnosticOf(response));
     }
     try {
@@ -790,14 +857,23 @@ export class EvaluationClient {
   async getEvaluatorVersion(id: string): Promise<EvaluatorVersion> {
     return productRegistryFields(await this.getScorerVersion(id));
   }
-  /** Creates or recovers a frozen invocation; Hue owns the gate verdict. */
+  /** Creates or recovers a frozen invocation; Hue owns the gate verdict. A request with
+   * `repetitions` needs a Hue deployment that runs them; an older one refuses it with HTTP 400. */
   async createEvalInvocation(
     input: CreateEvalInvocationInput,
     signal?: AbortSignal,
   ): Promise<EvalInvocation> {
     const body = createEvalInvocationInput.parse(input);
     return this.invocationResponse(
-      await this.request("POST", "/eval-invocations", body, REQUEST_BOUNDS, signal),
+      await this.request(
+        "POST",
+        "/eval-invocations",
+        body,
+        REQUEST_BOUNDS,
+        signal,
+        undefined,
+        body.repetitions !== undefined,
+      ),
       signal,
     );
   }

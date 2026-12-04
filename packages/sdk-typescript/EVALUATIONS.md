@@ -128,8 +128,10 @@ For CI gates, `createEvalInvocation` resolves a frozen manifest once. `getEvalIn
 recovers it before version resolution, and `getEvalInvocation` reads its saved state and original
 receipt without running agents. `createEvalBaseline` clones its frozen inputs for the intended
 base revision. After scoring settles, `finalizeEvalInvocation` freezes the server's decision;
-`cancelEvalInvocation` durably stops the invocation. Reuse each control request's original key
-and body. These methods require server support. The [CI CLI guide](./CLI.md#run-evaluations-in-ci)
+`cancelEvalInvocation` durably stops the invocation. `repetitions` (1 to 10) runs each case that
+many times in the invocation's run; its manifest then carries `repetitions` and each receipt result
+its `repetition`. Reuse each control request's original key and body. These methods require server
+support. The [CI CLI guide](./CLI.md#run-evaluations-in-ci)
 describes configuration, policy, process isolation, recovery, reports, and exit codes.
 
 ## Tags

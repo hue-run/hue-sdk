@@ -8,6 +8,33 @@ refuses to publish a version without a matching entry below.
 
 ## @hue-run/sdk (TypeScript)
 
+### Unreleased
+
+#### Breaking
+
+- `hue eval --ci` with `trials` above 1 (or `--trials <n>`) creates one invocation whose run
+  starts each case n times, as its repetitions, instead of n invocations named
+  `<name> · trial k/n` run one after another. `--min-pass-rate` keeps its meaning: the CLI reads
+  each case's passes over its trials from the receipt's per-repetition results, since Hue's own
+  verdict passes only when every trial passes. `results.json` keeps its fields: `invocationId`,
+  `runId` and `runUrl` name the run instead of null, and each `trials` entry is that run with its
+  receipt narrowed to the trial's `results` and a verdict read from the trial's cases.
+  `summary.md` lists each trial's verdict and the run URL once. `baselineCommand` executes one base
+  run, not one per trial, and an interrupted run reports its own receipt. A checkpoint of separate
+  trial runs is not resumed. Trials need a Hue release that runs an invocation's repetitions,
+  which is not out yet; until then Hue refuses the invocation, the CLI prints
+  `This Hue server does not support --trials as one run` and exits 2, without falling back to
+  separate runs. More than 5,000 executions (cases × trials) print
+  `Cases × trials exceeds 5,000 executions; lower trials or select fewer cases`. One trial sends
+  and reports what it did before. Migration: keep `trials` at 1 until your Hue deployment runs
+  repetitions, and read the run from the top-level `runUrl` rather than each trial's.
+
+#### Added
+
+- **Wire** An eval invocation with more than one trial is created with `repetitions`.
+  `createEvalInvocation` accepts `repetitions` (1 to 10), the invocation's manifest carries
+  `repetitions` and each receipt result its `repetition`. A request without it is unchanged.
+
 ### [0.31.3] - 2026-12-03
 
 #### Fixed
