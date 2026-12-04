@@ -93,7 +93,9 @@ function parseDelivery(body: unknown, config: Config) {
   }
   if (kind !== "event_callback" || payload.type !== "event_callback" || !isObject(payload.event))
     throw new BridgeError("Hue returned an invalid Slack socket payload");
-  const retryReason = headers["x-slack-retry-reason"];
+  const retryAttempt = typeof delivery.retryNum === "number" ? delivery.retryNum : 0;
+  const retryHeader = headers["x-slack-retry-reason"];
+  const retryReason = retryAttempt > 0 && typeof retryHeader === "string" ? retryHeader : null;
   return {
     id,
     kind: "socket" as const,
@@ -101,11 +103,9 @@ function parseDelivery(body: unknown, config: Config) {
       type: "events_api",
       accepts_response_payload: false,
       payload: socketPayload,
-      ...(typeof delivery.retryNum === "number" &&
-      delivery.retryNum > 0 &&
-      typeof retryReason === "string"
-        ? { retry_attempt: delivery.retryNum, retry_reason: retryReason }
-        : {}),
+      retry_attempt: retryAttempt,
+      // The listen API carries HTTP retry headers. Socket Mode calls an ack timeout "timeout".
+      retry_reason: retryReason === "http_timeout" ? "timeout" : retryReason,
     },
   };
 }

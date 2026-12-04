@@ -24,6 +24,8 @@ The maintained source for proving changes to `examples/`. Read this index, then 
   subscription, send a mention, then read the acknowledged delivery and the reply in its thread.
   Send a slash command and verify its immediate reply. Click a button that opens a modal, then
   submit the modal and verify that its acknowledgement changes the view.
+  Withhold the first event acknowledgement. Verify attempt 0 has a null retry reason, then
+  acknowledge attempt 1 with reason `timeout` under a fresh envelope ID.
 
 - [world-lifecycle-hooks](./world-lifecycle-hooks.md): standalone typed login outcomes, durable application delivery and cleanup after a World seals; uses its own synthetic MCP server instead of the shared OTLP stub.
 
