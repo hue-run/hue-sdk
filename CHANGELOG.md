@@ -8,7 +8,7 @@ refuses to publish a version without a matching entry below.
 
 ## @hue-run/sdk (TypeScript)
 
-### Unreleased
+### [0.32.0] - 2026-12-04
 
 #### Breaking
 
@@ -22,7 +22,7 @@ refuses to publish a version without a matching entry below.
   `summary.md` lists each trial's verdict and the run URL once. `baselineCommand` executes one base
   run, not one per trial, and an interrupted run reports its own receipt. A checkpoint of separate
   trial runs is not resumed. Trials need a Hue release that runs an invocation's repetitions,
-  which is not out yet; until then Hue refuses the invocation, the CLI prints
+  which Hue Cloud runs since 2026-12-04; an older deployment refuses the invocation, the CLI prints
   `This Hue server does not support --trials as one run` and exits 2, without falling back to
   separate runs. More than 5,000 executions (cases × trials) print
   `Cases × trials exceeds 5,000 executions; lower trials or select fewer cases`. One trial sends

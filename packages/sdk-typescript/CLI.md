@@ -50,7 +50,7 @@ project manifest are refused because managers can update ancestor locks; Python 
 The generated `hue.setup.mjs` or `hue_setup.py` always selects `captureContent: false` /
 `capture_content=False`. For a supported application, setup installs the dependency and adds the
 managed import and middleware registration to the existing entrypoint; an unreferenced helper is
-not a completed integration. TypeScript uses `@hue-run/sdk@0.31.3`, `@opentelemetry/api@1.9.1` and
+not a completed integration. TypeScript uses `@hue-run/sdk@0.32.0`, `@opentelemetry/api@1.9.1` and
 `@opentelemetry/context-async-hooks@2.11.0`; Python setup uses its separately tested package pin.
 Content capture requires an ordinary account-managed key and a later explicit application decision.
 
@@ -556,8 +556,8 @@ and Hue never receives or stores them. The command is part of the `hue` executab
 #   LANGFUSE_PUBLIC_KEY=pk-lf-...
 #   LANGFUSE_SECRET_KEY=sk-lf-...
 #   LANGFUSE_BASE_URL=https://cloud.langfuse.com
-npx -y @hue-run/sdk@0.31.3 import langfuse --env-path .env.langfuse --from 2026-01-01 --dry-run
-npx -y @hue-run/sdk@0.31.3 import langfuse --env-path .env.langfuse --from 2026-01-01 --media
+npx -y @hue-run/sdk@0.32.0 import langfuse --env-path .env.langfuse --from 2026-01-01 --dry-run
+npx -y @hue-run/sdk@0.32.0 import langfuse --env-path .env.langfuse --from 2026-01-01 --media
 ```
 
 `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` come from the environment or `--env-path`
@@ -1105,7 +1105,7 @@ node packages/sdk-typescript/scripts/verify-package.mjs --artifacts-dir .artifac
 # Set project to an existing supported fixture; use the same directory on resume.
 project=/absolute/path/to/supported-fixture
 node packages/sdk-typescript/scripts/verify-setup-live.mjs \
-  --archive .artifacts/typescript/hue-run-sdk-0.31.3.tgz \
+  --archive .artifacts/typescript/hue-run-sdk-0.32.0.tgz \
   --origin https://STAGING_ORIGIN \
   --project "$project" --command setup \
   --evidence .context/setup-staging-before-claim.json
@@ -1116,7 +1116,7 @@ the private local handoff and finish the real browser claim, then reconcile the 
 
 ```sh
 node packages/sdk-typescript/scripts/verify-setup-live.mjs \
-  --archive .artifacts/typescript/hue-run-sdk-0.31.3.tgz \
+  --archive .artifacts/typescript/hue-run-sdk-0.32.0.tgz \
   --origin https://STAGING_ORIGIN \
   --project "$project" --command claim \
   --evidence .context/setup-staging-after-claim.json
@@ -1158,11 +1158,11 @@ otherwise. Never hand the agent Hue-native tools (`context.tools`, `context.mcp`
 production agent lacks. Pin the SDK, so the agent's repository gains no dependency:
 
 ```sh
-npx -y @hue-run/sdk@0.31.3 eval --case "Refund an eligible charge" --command "node agent.js"
-npx -y @hue-run/sdk@0.31.3 eval --case https://app.hue.run/projects/demo/scenarios/<id> --command "python agent.py" --timeout 120 --baseline <run id>
-npx -y @hue-run/sdk@0.31.3 eval --set "Billing regressions" --command "node agent.js" --save-version
-npx -y @hue-run/sdk@0.31.3 eval --set "Billing regressions" --only "refund-eligible" --command "node agent.js"
-npx -y @hue-run/sdk@0.31.3 eval --worker --command "node agent.js" --agent-key support-agent --revision <new-agent-revision>
+npx -y @hue-run/sdk@0.32.0 eval --case "Refund an eligible charge" --command "node agent.js"
+npx -y @hue-run/sdk@0.32.0 eval --case https://app.hue.run/projects/demo/scenarios/<id> --command "python agent.py" --timeout 120 --baseline <run id>
+npx -y @hue-run/sdk@0.32.0 eval --set "Billing regressions" --command "node agent.js" --save-version
+npx -y @hue-run/sdk@0.32.0 eval --set "Billing regressions" --only "refund-eligible" --command "node agent.js"
+npx -y @hue-run/sdk@0.32.0 eval --worker --command "node agent.js" --agent-key support-agent --revision <new-agent-revision>
 ```
 
 `--set` (or `--dataset-version`) without `--scorer` or `--scorer-version` runs with every
@@ -1212,7 +1212,7 @@ export default function runMyAgent(inputs: JsonValue, context: SimulationTargetC
 ```
 
 ```sh
-npx -y @hue-run/sdk@0.31.3 eval --case "Refund an eligible charge" ./hue-agent.ts --content
+npx -y @hue-run/sdk@0.32.0 eval --case "Refund an eligible charge" ./hue-agent.ts --content
 ```
 
 `--scenario` remains an alias for `--case` for existing scripts. Pass one selection flag.
@@ -1606,8 +1606,8 @@ a world case, a fresh world. `concurrency` counts each trial of a case as one ca
 versions the invocation froze, and `baselineCommand` executes one base run. `deadlineSeconds`
 covers all trials together, so raise it with `trials`.
 
-Trials need a Hue release that runs an invocation's repetitions, which is not out yet. Until then
-Hue refuses the invocation, and the CLI reports `This Hue server does not support --trials as one
+Trials need a Hue release that runs an invocation's repetitions, which Hue Cloud runs since
+2026-12-04. An older deployment refuses the invocation, and the CLI reports `This Hue server does not support --trials as one
 run` with exit code 2; it does not fall back to separate runs. One trial is unaffected. Hue refuses an invocation of more than 5,000
 executions (cases × trials), reported as
 `Cases × trials exceeds 5,000 executions; lower trials or select fewer cases`.
