@@ -68,6 +68,7 @@ def evaluation_receiver():
         result_id=str(uuid4()),
         execution=None,
         completion=None,
+        finish_key=None,
         subject=None,
         scores={},
         requests=[],
@@ -104,6 +105,7 @@ def evaluation_receiver():
         fail_complete_repetition=None,
         lock=Lock(),
     )
+    finished_at = "2026-09-15T00:00:00Z"
     state.versions = [
         {
             "id": state.scorer_id,
@@ -323,6 +325,7 @@ def evaluation_receiver():
                 "id": state.experiment_id,
                 "datasetVersionId": state.version_id,
                 "caseCount": 1 + len(state.extra_cases),
+                "finishedAt": finished_at if state.finish_key is not None else None,
                 **({"repetitions": state.repetitions} if state.repetitions > 1 else {}),
                 "config": state.config,
                 "configDigest": "c" * 64,
@@ -451,7 +454,11 @@ def evaluation_receiver():
                 return 503, {}
             return 200, {"ids": state.scores[key]["ids"]}
         if path.endswith("/finish"):
-            return 200, {"id": state.experiment_id, "finishedAt": "2026-09-15T00:00:00Z"}
+            key = body["idempotencyKey"]
+            if state.finish_key is not None and state.finish_key != key:
+                return 409, {"error": "Experiment is already finished"}
+            state.finish_key = key
+            return 200, {"id": state.experiment_id, "finishedAt": finished_at}
         if path.endswith("/evaluation-runs") and method == "POST":
             state.historical = {"id": str(uuid4()), "itemId": str(uuid4())}
             return 200, {"id": state.historical["id"]}
@@ -1022,7 +1029,7 @@ def test_content_opt_out_covers_http_and_checkpoints_and_historical_unavailable(
 
 
 @pytest.mark.parametrize("missing_scores", [True, False])
-def test_remote_completion_recovers_missing_scores_in_a_fresh_directory(
+def test_remote_completion_recovers_finished_experiment_in_a_fresh_directory(
     evaluation_receiver, tmp_path, missing_scores
 ):
     receiver, calls = evaluation_receiver, []
@@ -1035,9 +1042,11 @@ def test_remote_completion_recovers_missing_scores_in_a_fresh_directory(
         recovered = run_experiment(**arguments)
         assert receiver.starts == 1 and calls == [1]
         assert recovered.subject_ids == first.subject_ids
+        assert recovered.executions == first.executions
         assert len(recovered.result_ids) == 1 and len(receiver.scores) == 1
         if not missing_scores:
-            assert recovered.result_ids == first.result_ids
+            assert recovered == first
+        assert sum(path.endswith("/finish") for _, path, _ in receiver.requests) == 1
     finally:
         arguments["hue"].shutdown()
 

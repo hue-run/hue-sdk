@@ -114,6 +114,11 @@ The runner saves a starting marker before requesting an execution and a running 
 
 The target's outcome (its state, its output when result content is persisted, its error and its trace) is saved as soon as it returns, before the scorers' files are fetched or anything is scored, so a failure after that resumes and scores the saved outcome without running the target again. Prepared completion/results and their stable request keys are saved before upload. A dropped acknowledgement can replay the same request without repeating the target or acknowledged scoring, within Hue's replay window. Hue's scheduled sweep, or the run's own finish, settles an attempt still started ten minutes after its World ended. With no World, the finish settles it a day after it started and the sweep three days after. Past the window, the replay is refused with `409` `client_abandoned` and the case must run again in a new experiment. A crash while the target runs, or a saved outcome whose output was not persisted, is uncertain; custom scorers may recompute after a crash before their results are saved. The runner stops starting new cases after a failure and lets already-running callbacks finish safely.
 
+To recover completed executions from Hue, call `run_experiment` with the original `experiment_id`
+and a fresh private checkpoint directory. Each recovered execution needs a saved subject. The runner
+returns existing result IDs and computes missing local scores in the original scoring run. If Hue
+already recorded the finish time, the runner returns the report without finishing the run again.
+
 `run_experiment` and `rescore` are synchronous entry points with worker concurrency defaulting
 to 20. Any positive JavaScript-safe integer is accepted. Sync and async callbacks are supported
 inside their workers. From an async application, call the runner through `asyncio.to_thread`.
