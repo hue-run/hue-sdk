@@ -902,6 +902,10 @@ def snapshot_pending_span(
     )
 
 
+class _OwnedLogRecord(ReadableLogRecord):
+    """Keep space for Hue's held media and weakrefs when OpenTelemetry uses slots."""
+
+
 def snapshot_log(
     log_record: ReadWriteLogRecord,
     capture_content: bool = True,
@@ -942,7 +946,7 @@ def snapshot_log(
         )
         record.event_name = budget.value(record.event_name)
         record.severity_text = budget.value(record.severity_text)
-        result = ReadableLogRecord(
+        result = _OwnedLogRecord(
             log_record=record,
             resource=resource,
             instrumentation_scope=budget.scope(log_record.instrumentation_scope),

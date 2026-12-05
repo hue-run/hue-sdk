@@ -1009,7 +1009,7 @@ class MemoryLogExporter(LogRecordExporter):
         self.records.extend(batch)
         return LogRecordExportResult.SUCCESS
 
-    def shutdown(self):
+    def shutdown(self, timeout_millis=30_000):
         pass
 
     def force_flush(self, timeout_millis=30_000):
