@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { isLoopbackHost } from "../config.js";
+import { linkTarget, pinnedFetch } from "../signed-url.js";
 import { uuid } from "./json.js";
 
 /**
@@ -595,10 +596,16 @@ export class MediaClient {
     try {
       let response: Response;
       try {
-        response = await fetch(grant.url, {
+        const target = await linkTarget(new URL(grant.url), this.#baseUrl);
+        if (!target) throw new MediaFetchError("failed");
+        const init: RequestInit = {
           redirect: "manual",
           signal: AbortSignal.any([idle.signal, ...(signal ? [signal] : [])]),
-        });
+        };
+        response =
+          target === "origin"
+            ? await fetch(grant.url, init)
+            : await pinnedFetch(grant.url, init, target);
       } catch (error) {
         throw new MediaFetchError("failed", undefined, undefined, { cause: error });
       }

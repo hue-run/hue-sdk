@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import hashlib
 import io
-import ipaddress
 import json
 import os
 import random
@@ -20,7 +19,7 @@ import re
 import sys
 import weakref
 from collections import OrderedDict, deque
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from heapq import heappop, heappush
 from threading import Condition, Event, Lock, Thread, Timer, local
@@ -29,6 +28,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import requests
+import urllib3
 from opentelemetry.context import attach, detach
 
 from ._attachment import PathFile, file_source
@@ -72,6 +72,7 @@ from ._large_media import (
 from ._limits import TRUNCATED_KEY, cut_utf8, over_utf8
 from ._otel_compat import export_context
 from ._records import truncated_marker, with_truncated_keys
+from ._signed_url import link_target, pinned, resolve_host, same_origin
 from ._tool_definitions import scrub_tool_credentials
 
 # The span attribute listing the values the SDK uploaded apart from the span: one compact JSON
@@ -321,13 +322,6 @@ def _blob_entry(
     if name is not None:
         entry["name"] = name
     return json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
-
-
-def _loopback(hostname: str) -> bool:
-    try:
-        return ipaddress.ip_address(hostname).is_loopback
-    except ValueError:
-        return hostname.lower() == "localhost"
 
 
 class HeldValues:
@@ -1200,29 +1194,45 @@ class BlobUploader:
         body: Any,
         deadline: float,
         limit: int,
+        addresses: Sequence[str] = (),
     ) -> _Reply | None:
-        remaining = deadline - monotonic()
-        if remaining <= 0 or self._closed:
-            return None
+        """One request within ``deadline``; with ``addresses``, connected to the first of them
+        that accepts the connection and nowhere else."""
         token = None
         try:
             # Uploads are the SDK's own export traffic: an instrumentation must not trace them.
             token = attach(export_context())
-            with requests.Session() as session:
-                # The environment's proxy and CA settings apply, as to the OTLP requests; an
-                # explicit no-op auth keeps .netrc credentials off every request, the store's
-                # included, whose signature is in its URL.
-                response = session.request(
-                    method,
-                    url,
-                    headers=dict(headers),
-                    data=body,
-                    auth=_no_auth,
-                    timeout=(min(remaining, self._timeout), min(remaining, self._timeout)),
-                    allow_redirects=False,
-                    stream=True,
-                )
-                return _Reply(response, limit, deadline)
+            candidates: Sequence[str | None] = addresses or [None]
+            for address in candidates:
+                remaining = deadline - monotonic()
+                if remaining <= 0 or self._closed:
+                    return None
+                try:
+                    with requests.Session() as session:
+                        sent, host, proxies = (
+                            pinned(session, url, address) if address else (url, {}, None)
+                        )
+                        # The environment's proxy and CA settings apply, as to the OTLP
+                        # requests; an explicit no-op auth keeps .netrc credentials off every
+                        # request, the store's included, whose signature is in its URL.
+                        response = session.request(
+                            method,
+                            sent,
+                            headers={**headers, **host},
+                            data=body,
+                            proxies=proxies,
+                            auth=_no_auth,
+                            timeout=(min(remaining, self._timeout), min(remaining, self._timeout)),
+                            allow_redirects=False,
+                            stream=True,
+                        )
+                        return _Reply(response, limit, deadline)
+                except requests.ConnectionError as error:
+                    # A connection that never opened sent nothing: the next address is tried.
+                    reason = getattr(error.args[0], "reason", None) if error.args else None
+                    if not isinstance(reason, urllib3.exceptions.ConnectTimeoutError):
+                        return None
+            return None
         except Exception:
             return None
         finally:
@@ -1288,13 +1298,23 @@ class BlobUploader:
         answer, a 408, 429 or 5xx is tried again; any other refusal is final."""
         url = f"{self._base_url}/api/v1/otlp/blobs"
         for attempt in range(UPLOAD_ATTEMPTS):
-            reply = self._request(
-                "POST",
-                url,
-                self._headers,
-                body,
-                monotonic() + self._timeout,
-                _MAX_JSON_RESPONSE_BYTES,
+            # A name that does not resolve is no answer, tried again as one.
+            try:
+                hue = resolve_host(urlsplit(url).hostname or "")
+            except (OSError, ValueError, UnicodeError):
+                hue = []
+            reply = (
+                self._request(
+                    "POST",
+                    url,
+                    self._headers,
+                    body,
+                    monotonic() + self._timeout,
+                    _MAX_JSON_RESPONSE_BYTES,
+                    hue,
+                )
+                if hue
+                else None
             )
             if reply is not None:
                 status = reply.status
@@ -1323,7 +1343,7 @@ class BlobUploader:
                 if status == 200 or (
                     status == 409 and isinstance(answer, dict) and answer.get("status") == "exists"
                 ):
-                    return self._reservation(answer, size)
+                    return self._reservation(answer, size, hue)
                 if status == 413:
                     return {"fallback": "too_large"}
                 if not _retried(status):
@@ -1332,8 +1352,9 @@ class BlobUploader:
                 break
         return {"fallback": "failed"}
 
-    def _reservation(self, answer: Any, size: int) -> dict[str, Any]:
-        """A 200 answer read: ``exists``, or an upload whose URL and headers are usable."""
+    def _reservation(self, answer: Any, size: int, hue: list[str]) -> dict[str, Any]:
+        """A 200 answer read: ``exists``, or an upload whose URL and headers are usable. ``hue``
+        holds the addresses the reservation reached Hue on."""
         if not isinstance(answer, dict):
             return {"fallback": "failed"}
         ref = answer.get("ref")
@@ -1354,12 +1375,15 @@ class BlobUploader:
             return {"fallback": "failed"}
         try:
             parsed = urlsplit(url)
-            hostname = parsed.hostname or ""
+            own = same_origin(url, self._base_url)
         except ValueError:
             return {"fallback": "failed"}
-        # The bytes go only where TLS protects them, or to a loopback development store.
-        secure = parsed.scheme == "https" or (parsed.scheme == "http" and _loopback(hostname))
-        if not secure or parsed.username is not None or parsed.password is not None:
+        # Hue's own origin, or a store over HTTPS whose addresses the PUT checks (link_target).
+        if (
+            (not own and parsed.scheme != "https")
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
             return {"fallback": "failed"}
         signed: dict[str, str] = {}
         for name, value in headers.items():
@@ -1388,7 +1412,7 @@ class BlobUploader:
                 pass
         return {
             "content_type": content_type,
-            "grant": {"url": url, "headers": signed, "expires_at": expires_at},
+            "grant": {"url": url, "headers": signed, "expires_at": expires_at, "hue": hue},
         }
 
     def _put(
@@ -1398,11 +1422,24 @@ class BlobUploader:
         deadline (``put_seconds``): an attempt that runs out of it is final. A source that no
         longer holds its bytes (a file changed since it was recorded) ends the request before its
         body is complete, and fails the value without a retry."""
+        try:
+            target = link_target(grant["url"], self._base_url)
+        except OSError:
+            # A store's name that does not resolve is no answer, tried again as one.
+            return "transient", None
+        if target is None:
+            return "failed", None
         deadline = monotonic() + put_seconds(size, self._timeout)
         body = _Body(value, size, deadline, lambda: self._closed)
         try:
             reply = self._request(
-                "PUT", grant["url"], grant["headers"], body, deadline, _MAX_ERROR_RESPONSE_BYTES
+                "PUT",
+                grant["url"],
+                grant["headers"],
+                body,
+                deadline,
+                _MAX_ERROR_RESPONSE_BYTES,
+                target if isinstance(target, list) else grant["hue"],
             )
         finally:
             complete = body.complete

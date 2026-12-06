@@ -5,7 +5,8 @@ import { open, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { constants } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
 import { parseArgs, parseEnv } from "node:util";
-import { MAX_FILE_DATA_BYTES, isLoopbackHost } from "../config.js";
+import { MAX_FILE_DATA_BYTES } from "../config.js";
+import { linkTarget, pinnedFetch } from "../signed-url.js";
 import { sdkVersion } from "../version.js";
 import { createWorldClient, HueWorldError, type WorldClient } from "../world/client.js";
 import {
@@ -461,7 +462,7 @@ async function createWorld(argv: string[], ctx: Context, io: WorldCommandIo): Pr
     url = creation.url;
     ctx.note(`World creation ${creation.id} started${url ? `: ${url}` : ""}`);
     if (groups.size) {
-      await upload(ctx, answer, groups);
+      await upload(ctx, origin, answer, groups);
       creation = creationOf(
         await hueJson(ctx, hue, "POST", `/api/v1/world-creations/${creation.id}/uploaded`),
       );
@@ -817,7 +818,12 @@ async function digest(path: string): Promise<{ byteSize: number; sha256: string 
 }
 
 /** Sends each file Hue asks for to its signed URL. The URLs are capabilities: never printed. */
-async function upload(ctx: Context, answer: JsonObject, groups: Map<string, Upload[]>) {
+async function upload(
+  ctx: Context,
+  origin: string,
+  answer: JsonObject,
+  groups: Map<string, Upload[]>,
+) {
   const asked = Array.isArray(answer.uploads) ? answer.uploads : [];
   for (const entry of asked) {
     if (!isObject(entry) || typeof entry.app !== "string" || typeof entry.file !== "number")
@@ -836,11 +842,15 @@ async function upload(ctx: Context, answer: JsonObject, groups: Map<string, Uplo
     } catch {
       throw new WorldCommandError(`Hue answered no upload URL for ${source.label}`);
     }
-    if (
-      target.protocol !== "https:" &&
-      !(target.protocol === "http:" && isLoopbackHost(target.hostname))
-    )
-      throw new WorldCommandError(`Hue answered an insecure upload URL for ${source.label}`);
+    const pinned = await linkTarget(target, origin).catch(() => {
+      throw new WorldCommandError(
+        `The upload URL's host for ${source.label} could not be resolved`,
+      );
+    });
+    if (!pinned)
+      throw new WorldCommandError(
+        `Hue answered an upload URL for ${source.label} that is neither on Hue's origin nor public HTTPS`,
+      );
     ctx.secrets.push(target.href, target.search);
     const headers: Record<string, string> = {};
     if (isObject(entry.uploadHeaders))
@@ -856,7 +866,13 @@ async function upload(ctx: Context, answer: JsonObject, groups: Map<string, Uplo
         body: new Uint8Array(await source.bytes()),
         timeoutMs: UPLOAD_TIMEOUT_MS,
       },
-      ctx.transport,
+      pinned === "origin"
+        ? ctx.transport
+        : {
+            ...ctx.transport,
+            fetch: ((input: string, init: RequestInit = {}) =>
+              pinnedFetch(input, init, pinned)) as typeof fetch,
+          },
       slowDown,
     );
     if (status < 200 || status >= 300)

@@ -8,6 +8,19 @@ refuses to publish a version without a matching entry below.
 
 ## @hue-run/sdk (TypeScript)
 
+### Unreleased
+
+#### Security
+
+- A signed URL a Hue answer names is used only on the configured Hue origin, or over HTTPS to a
+  host whose every address is public. The request then connects only to the addresses checked,
+  so a second DNS answer cannot move it. Plain HTTP to another loopback host or port, and
+  `allowInsecureHttp` to another host, are refused. This covers value uploads, evaluation artifact
+  uploads, media downloads, managed-target file uploads, `hue traces import upload` and
+  `hue world create` uploads. A value upload to Hue's own origin connects to the address its
+  reservation reached. A refused value keeps its inline fallback; the other requests fail as
+  they fail for an invalid URL.
+
 ### [0.32.0] - 2026-12-04
 
 #### Breaking
@@ -2296,6 +2309,16 @@ No registry release is claimed until publication and registry acceptance complet
 
 - Restore correlated log export and clean shutdown with OpenTelemetry 1.46.
 - Preserve captured HTTP span fields when OpenTelemetry 1.46 reaches its attribute count limit.
+
+#### Security
+
+- A signed URL a Hue answer names is used only on the configured Hue origin, or over HTTPS to a
+  host whose every address is public. The request then connects only to the addresses checked,
+  so a second DNS answer cannot move it. Plain HTTP to another loopback host or port is refused.
+  This covers value uploads, evaluation artifact uploads, media downloads and managed-target file
+  uploads. A value upload to Hue's own origin connects to the address its reservation reached. A
+  refused value keeps its inline fallback; the other requests fail as they fail for an invalid
+  URL.
 
 ### [0.16.0] - 2026-12-02
 

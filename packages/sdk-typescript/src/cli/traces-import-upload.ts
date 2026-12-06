@@ -1,6 +1,8 @@
 import { readFile, rename, stat, writeFile } from "node:fs/promises";
+import type { LookupFunction } from "node:net";
 import { join } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
+import { linkTarget, pinnedFetch } from "../signed-url.js";
 import { sdkVersion } from "../version.js";
 import {
   manifestTotals,
@@ -404,6 +406,8 @@ export async function uploadTraceBundle(
       body?: Uint8Array | string;
       authorized?: boolean;
       timeoutMs?: number;
+      /** Sent through {@link pinnedFetch} on these addresses, not the fetch seam. */
+      lookup?: LookupFunction;
     } = {},
   ): Promise<Reply> => {
     const headers: Record<string, string> = { "user-agent": userAgent, ...init.headers };
@@ -414,7 +418,7 @@ export async function uploadTraceBundle(
       let response: Response | undefined;
       let retryAfter: number | undefined;
       try {
-        response = await fetcher(url, {
+        const requestInit: RequestInit = {
           method,
           headers,
           ...(init.body !== undefined ? { body: init.body as RequestInit["body"] } : {}),
@@ -422,7 +426,10 @@ export async function uploadTraceBundle(
           cache: "no-store",
           credentials: "omit",
           signal: AbortSignal.any([timeout, forced.signal]),
-        });
+        };
+        response = init.lookup
+          ? await pinnedFetch(url, requestInit, init.lookup)
+          : await fetcher(url, requestInit);
       } catch {
         if (forced.signal.aborted) throw new Interrupted();
         response = undefined;
@@ -595,12 +602,15 @@ export async function uploadTraceBundle(
             "protocol",
           );
         }
-        if (
-          target.protocol !== "https:" &&
-          !(target.protocol === "http:" && isLoopback(target.hostname))
-        )
+        const pinned = await linkTarget(target, importUrl.origin).catch(() => {
           throw new UploadStop(
-            "Hue answered a value reservation with an insecure upload URL",
+            `The upload URL's host for value ${blob.sha256} could not be resolved`,
+            "upload_failed",
+          );
+        });
+        if (!pinned)
+          throw new UploadStop(
+            "Hue answered a value reservation with an upload URL that is neither on Hue's origin nor public HTTPS",
             "protocol",
           );
         const headers: Record<string, string> = {};
@@ -615,6 +625,7 @@ export async function uploadTraceBundle(
             body: bytes,
             authorized: false,
             timeoutMs: BLOB_TIMEOUT_MS,
+            ...(pinned === "origin" ? {} : { lookup: pinned }),
           },
         );
         // 412: the object exists already (another upload of the same value won).

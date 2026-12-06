@@ -5,6 +5,7 @@ import { context, ROOT_CONTEXT, SpanStatusCode, trace, type Tracer } from "@open
 import { W3CTraceContextPropagator } from "@opentelemetry/core";
 import { validateOptions } from "./config.js";
 import { json, uuid } from "./evals/json.js";
+import { linkTarget } from "./signed-url.js";
 import type { JsonValue } from "./types.js";
 
 const MIB = 1024 * 1024;
@@ -415,6 +416,8 @@ class InvocationApi {
     );
   }
   async upload(url: string, data: Uint8Array, headers: Record<string, string>, deadline: number) {
+    const target = await linkTarget(new URL(url), this.baseUrl);
+    if (!target) throw new Error("Hue managed upload failed");
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new Error("deadline");
     const signal = AbortSignal.timeout(remaining);
@@ -437,6 +440,7 @@ class InvocationApi {
         {
           method: "PUT",
           agent: false,
+          ...(target === "origin" ? {} : { lookup: target }),
           signal,
           maxHeaderSize: 16 * 1024,
           headers: { ...headers, "content-length": String(data.byteLength) },

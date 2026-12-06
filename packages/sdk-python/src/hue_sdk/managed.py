@@ -23,6 +23,7 @@ from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapProp
 
 from ._inline_files import is_media_content_type
 from ._otel_compat import suppress_instrumentation
+from ._signed_url import link_target, pinned
 from .evals._json import MISSING, encode, json_value, uuid
 from .transport import DEFAULT_BASE_URL, normalize_base_url
 
@@ -374,6 +375,7 @@ class _PermanentError(Exception):
 
 class _InvocationApi:
     def __init__(self, base_url: str, token: str, execution_id: str) -> None:
+        self._base_url = base_url
         self._url = f"{base_url}/api/v1/managed-executions/{execution_id}"
         self._token = token
 
@@ -405,15 +407,29 @@ class _InvocationApi:
             # No netrc/proxy credentials, automatic retries or redirected bearer tokens.
             with requests.Session() as session:
                 session.trust_env = False
+                url, host, proxies = self._url + path, {}, None
+                if upload:
+                    target = link_target(path, self._base_url)
+                    if target is None:
+                        raise _PermanentError()
+                    # shortcut: connects to the first checked address only (as media
+                    # downloads do).
+                    url, host, proxies = (
+                        pinned(session, path, target[0])
+                        if isinstance(target, list)
+                        else (path, {}, None)
+                    )
                 with session.request(
                     method,
-                    path if upload else self._url + path,
+                    url,
                     data=data,
                     headers={
                         **({} if upload else {"Authorization": f"Bearer {self._token}"}),
                         **({"Content-Type": content_type} if content_type else {}),
                         **(upload_headers or {}),
+                        **host,
                     },
+                    proxies=proxies,
                     timeout=remaining,
                     allow_redirects=False,
                     stream=True,

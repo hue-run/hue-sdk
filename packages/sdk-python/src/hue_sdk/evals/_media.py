@@ -27,6 +27,7 @@ import urllib3
 
 from .._inline_files import loads_message
 from .._otel_compat import suppress_instrumentation
+from .._signed_url import link_target, pinned
 
 MediaFetchErrorReason = Literal[
     "not_found", "missing", "unavailable", "forbidden", "too_large", "digest_mismatch", "failed"
@@ -450,22 +451,36 @@ class MediaClient:
         hasher = hashlib.sha256()
         data = bytearray()
         try:
-            with requests.get(
-                grant.url,
-                auth=_no_auth,
-                # A read timeout bounds each wait for bytes, not the whole download.
-                timeout=max(self._timeout, _MIN_DOWNLOAD_IDLE_SECONDS),
-                allow_redirects=False,
-                stream=True,
-            ) as response:
-                if not 200 <= response.status_code < 300:
-                    raise MediaFetchError("failed", response.status_code)
-                for chunk in response.iter_content(chunk_size=65536):
-                    if len(data) + len(chunk) > grant.size:
-                        raise MediaFetchError("digest_mismatch")
-                    hasher.update(chunk)
-                    data += chunk
-        except requests.RequestException:
+            target = link_target(grant.url, self._base_url)
+            if target is None:
+                raise MediaFetchError("failed")
+            with requests.Session() as session:
+                # shortcut: connects to the first checked address only; try the others if a
+                # store's first address turns out unreachable.
+                url, host, proxies = (
+                    pinned(session, grant.url, target[0])
+                    if isinstance(target, list)
+                    else (grant.url, {}, None)
+                )
+                with session.get(
+                    url,
+                    headers=host,
+                    proxies=proxies,
+                    auth=_no_auth,
+                    # A read timeout bounds each wait for bytes, not the whole download.
+                    timeout=max(self._timeout, _MIN_DOWNLOAD_IDLE_SECONDS),
+                    allow_redirects=False,
+                    stream=True,
+                ) as response:
+                    if not 200 <= response.status_code < 300:
+                        raise MediaFetchError("failed", response.status_code)
+                    for chunk in response.iter_content(chunk_size=65536):
+                        if len(data) + len(chunk) > grant.size:
+                            raise MediaFetchError("digest_mismatch")
+                        hasher.update(chunk)
+                        data += chunk
+        except OSError:
+            # requests' errors are OSErrors too, as is a link's host that does not resolve.
             raise MediaFetchError("failed") from None
         if len(data) != grant.size or hasher.hexdigest() != sha256:
             raise MediaFetchError("digest_mismatch")
