@@ -2290,7 +2290,7 @@ No registry release is claimed until publication and registry acceptance complet
 
 ## hue-run (Python)
 
-### Unreleased
+### [0.16.1] - 2026-12-06
 
 #### Fixed
 
