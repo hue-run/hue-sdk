@@ -2290,12 +2290,14 @@ No registry release is claimed until publication and registry acceptance complet
 
 ## hue-run (Python)
 
-### Unreleased
+### [0.16.1] - 2026-12-06
 
 #### Fixed
 
 - Restore correlated log export and clean shutdown with OpenTelemetry 1.46.
 - Preserve captured HTTP span fields when OpenTelemetry 1.46 reaches its attribute count limit.
+- `run_experiment` recovers an already-finished evaluation run from a fresh checkpoint
+  directory without sending a second finish request.
 
 ### [0.16.0] - 2026-12-02
 

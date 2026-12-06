@@ -43,7 +43,8 @@ Terminal executions with a saved subject resume scoring in the original scoring 
 fresh checkpoint directory. TypeScript: `bun test tests/evals.test.ts -t "fresh checkpoint recovers"`
 recovers the original subjects and scores of an already-finished experiment with one finish
 request across both calls. Python: `pytest tests/test_evaluations.py -k remote_completion` checks
-recovery of missing scores and preservation of existing result receipts.
+that an already-finished run keeps its existing result IDs or recovers missing scores without
+repeating a target or sending a second finish request.
 
 - The stub does not implement evaluation routes; a script that calls `EvaluationClient` against it fails. Use the test receivers.
 - A live run against a real Hue project needs a maintainer's project key and is not part of PR verification.

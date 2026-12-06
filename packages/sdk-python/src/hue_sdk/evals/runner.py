@@ -821,6 +821,8 @@ def run_experiment(
                 schema_timeout_millis=schema_timeout_millis,
             )
             report.result_ids[:] = list(dict.fromkeys([*report.result_ids, *recovered.result_ids]))
+        if experiment.get("finishedAt"):
+            return report
         finish = store.read("finish")
         if finish is None:
             finish = {"key": str(uuid4())}
