@@ -23,7 +23,10 @@ An application opens `Hue(base_url, api_key, ...)`, records spans, model calls a
   suppressing the application call. A later client registration wraps replaced methods again.
   Captured MIME fields declare JSON while allowed header attributes preserve original content types.
   Original SDK attribute limits remain authoritative: URI expansions are omitted, accepted body
-  cuts use structured markers and dropped keys stay absent.
+  cuts use structured markers and dropped keys stay absent. On a full span, Hue's capture
+  writes still replace the oldest key within the same count limit. Run
+  `pytest tests/test_http_markers.py -k 'admits_complete_bodies or without_restoring'` against the
+  installed wheel with OpenTelemetry 1.40 and 1.46.
 - `py-http-compression` decodes complete raw gzip/x-gzip, zlib/raw deflate and stacked encodings
   in bounded copies. Raw Brotli uses the optional `compression` extra and its bounded API, with
   a fixed 32 KiB maximum output block per call. Each layer must fit the capture cap. At most

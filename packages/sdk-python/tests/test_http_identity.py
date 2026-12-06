@@ -6,6 +6,7 @@ import time
 
 import pytest
 import requests
+from opentelemetry.attributes import BoundedAttributes
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 from opentelemetry.sdk.resources import Resource
@@ -21,6 +22,12 @@ from hue_sdk import Hue
 POLICIES = ({}, {"capture_content": False}, {"capture_http_bodies": False})
 
 
+def overflow_attributes(discarded, retained):
+    # Build the same source-span state with either SDK overflow policy.
+    probe = BoundedAttributes(maxlen=1, attributes={"first": 1, "last": 2})
+    return {**retained, **discarded} if "first" in probe else {**discarded, **retained}
+
+
 @pytest.mark.parametrize(
     "value_length,count,mode",
     (
@@ -28,7 +35,7 @@ POLICIES = ({}, {"capture_content": False}, {"capture_http_bodies": False})
         (4, 0, "missing"),
         (16, 8, "missing"),
         (4, 8, "missing"),
-        (64, 8, "evicted"),
+        (64, 8, "dropped"),
         (64, 8, "ordinary"),
         (64, 8, "invalid"),
         (16, 0, "ordinary"),
@@ -45,10 +52,11 @@ def test_provider_dropped_method_keeps_client_names_and_uri_copies_safe(
     raw = app.url + "/token/" + secret + "/items"
     name = "ordinary-client-operation" if mode == "ordinary" else "GET " + raw
     values = {"url.full": raw}
-    if mode == "evicted":
-        values = {"http.request.method": "GET"}
-        values.update({f"filler.{index}": "value" for index in range(count)})
-        values["url.full"] = raw
+    if mode == "dropped":
+        values = overflow_attributes(
+            {"http.request.method": "GET", "extra": True},
+            {**{f"filler.{index}": "value" for index in range(count - 1)}, "url.full": raw},
+        )
     elif mode == "invalid":
         values["http.request.method"] = "/bad"
     try:
@@ -64,6 +72,9 @@ def test_provider_dropped_method_keeps_client_names_and_uri_copies_safe(
             ) as original:
                 expected_id = original.get_span_context().span_id.to_bytes(8, "big")
                 accepted = dict(original.attributes)
+                if mode == "dropped":
+                    assert "http.request.method" not in accepted and "url.full" in accepted
+                    assert original.dropped_attributes == 2
                 assert get("requests", raw) == BODY
             assert hue.force_flush()
         (stored,) = [span for span in receiver.spans() if span.span_id == expected_id]
@@ -360,7 +371,9 @@ def test_dropped_url_attributes_cannot_leave_capability_secrets_in_the_http_span
             with provider.get_tracer("application").start_as_current_span(
                 "GET " + raw,
                 kind=SpanKind.CLIENT,
-                attributes={"url.full": raw, "http.url": raw, method_key: "GET"},
+                attributes=overflow_attributes(
+                    {"url.full": raw, "http.url": raw}, {method_key: "GET"}
+                ),
             ):
                 assert get("requests", raw) == BODY
             assert hue.force_flush()

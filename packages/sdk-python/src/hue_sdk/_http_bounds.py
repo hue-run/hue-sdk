@@ -8,7 +8,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from opentelemetry.attributes import BoundedAttributes
+from opentelemetry.sdk.trace import Span as SDKSpan
 from opentelemetry.sdk.trace import SpanLimits
+from opentelemetry.trace import Span
 
 
 @dataclass(frozen=True)
@@ -25,6 +27,35 @@ class _SpanFacts:
 
 
 _spans: dict[tuple[int, int], _SpanFacts] = {}
+
+
+def set_http_attribute(span: Span, key: str, value: str | int | list[str]) -> None:
+    # OTel 1.46 dropped new keys at capacity. Preserve oldest-first eviction for Hue's
+    # HTTP writes only, under the SDK's span lock so the write cannot race span.end().
+    write = span.set_attribute
+    if (
+        not isinstance(span, SDKSpan)
+        or getattr(write, "__func__", None) is not SDKSpan.set_attribute
+    ):
+        write(key, value)
+        return
+    attributes = getattr(span, "_attributes", None)
+    mutable = getattr(span, "_is_mutable", None)
+    lock = getattr(span, "_lock", None)
+    if (
+        type(attributes) is BoundedAttributes
+        and attributes.maxlen
+        and callable(mutable)
+        and lock is not None
+    ):
+        with lock:
+            if mutable():
+                if key not in attributes and len(attributes) >= attributes.maxlen:
+                    del attributes[next(iter(attributes))]
+                    attributes.dropped += 1
+                attributes[key] = value
+                return
+    write(key, value)
 
 
 def _key(span: Any) -> tuple[int, int] | None:

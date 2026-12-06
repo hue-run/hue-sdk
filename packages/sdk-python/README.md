@@ -413,9 +413,10 @@ placeholder and its observed byte count rather than body text. The span also lis
 content key in its `hue.truncated` attribute. The span remains present. HTTP bodies are not uploaded
 as oversized span values.
 
-OpenTelemetry's configured attribute limits still apply. Accepted body values shortened by those
-limits carry structured cut markers, while dropped attributes remain missing. URL rewrites that
-exceed the source attribute limit are omitted rather than expanded or restored.
+OpenTelemetry's configured attribute limits still apply. When a span is full, Hue's HTTP capture
+writes replace older attributes without increasing the count. Accepted body values shortened by
+the value limit carry structured cut markers, while dropped attributes remain missing. URL
+rewrites that exceed the source attribute limit are omitted rather than expanded or restored.
 
 Unbuffered request streams remain unread and record no request body. Request body-size attributes
 require a known byte count. Capture never reads a response stream ahead of its consumer.
