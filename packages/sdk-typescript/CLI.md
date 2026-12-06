@@ -1257,8 +1257,8 @@ command's parsed stdout, or `{"replies": [...]}` for a conversation case; `null`
 former; a case failed for its telemetry has `state: "error"`,
 `passed: false` and
 `telemetry: { code: "telemetry_not_accepted", issues: [{ signal, kind, status?, count }] }`. `--wait <seconds>` (default 300) bounds the verdict wait because
-Hue-owned `world_outcome` checks are graded after the world seals. An experiment always covers
-every case of the saved version; there is no case subset.
+Hue-owned `world_outcome` checks are graded after the world seals. Unless you select cases with
+`--only`, a run covers every case in the saved version.
 
 `hue eval` runs up to 20 cases at a time by default in one-shot and worker modes.
 `--concurrency 1` runs cases serially. Any positive safe integer takes precedence.
