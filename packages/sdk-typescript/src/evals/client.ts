@@ -1200,10 +1200,13 @@ export class EvaluationClient {
     return this.request<Page<EvaluationRunSummary>>("GET", `/evaluation-runs${this.page(page)}`);
   }
   /** Lists the subjects of an evaluation run. */
-  listEvaluationItems(id: string, page?: PageOptions) {
+  listEvaluationItems(id: string, page?: PageOptions, signal?: AbortSignal) {
     return this.request<Page<EvaluationItem>>(
       "GET",
       `/evaluation-runs/${uuid(id)}/items${this.page(page)}`,
+      undefined,
+      REQUEST_BOUNDS,
+      signal,
     );
   }
   /** Reads an immutable subject, including output and reference when available. */
@@ -1218,15 +1221,24 @@ export class EvaluationClient {
     }>("POST", `/evaluation-runs/${uuid(id)}/results`, input);
   }
   /** Lists result summaries of an evaluation run. */
-  listResults(id: string, page?: PageOptions) {
+  listResults(id: string, page?: PageOptions, signal?: AbortSignal) {
     return this.request<Page<ResultSummary>>(
       "GET",
       `/evaluation-runs/${uuid(id)}/results${this.page(page)}`,
+      undefined,
+      REQUEST_BOUNDS,
+      signal,
     );
   }
   /** Reads a full stored result. */
-  getResult(id: string) {
-    return this.request<StoredResult>("GET", `/evaluation-results/${uuid(id)}`);
+  getResult(id: string, signal?: AbortSignal) {
+    return this.request<StoredResult>(
+      "GET",
+      `/evaluation-results/${uuid(id)}`,
+      undefined,
+      REQUEST_BOUNDS,
+      signal,
+    );
   }
   /** Creates a run using product request fields on the existing v1 path. */
   async createRun(input: {

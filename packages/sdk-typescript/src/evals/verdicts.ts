@@ -59,7 +59,7 @@ export interface VerdictResult {
 
 /** Outcome of {@link waitForResults}. */
 export interface VerdictResults {
-  /** Whether every item has a terminal result for every pinned scorer version. */
+  /** Whether every item has a terminal result for every pinned version and all details were read. */
   complete: boolean;
   /** Evaluation items that were waited for. */
   items: {
@@ -74,14 +74,28 @@ export interface VerdictResults {
 
 const TERMINAL = new Set(["scored", "error", "skipped"]);
 
+async function readUntilAborted<T>(
+  request: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T | undefined> {
+  if (signal?.aborted) return;
+  try {
+    return await request();
+  } catch (error) {
+    if (!signal?.aborted) throw error;
+  }
+}
+
 async function allPages<T>(
   page: (after?: string) => Promise<{ items: T[]; nextCursor: string | null }>,
+  signal?: AbortSignal,
 ): Promise<T[]> {
   const items: T[] = [];
   const cursors = new Set<string>();
   let after: string | undefined;
   do {
-    const response = await page(after);
+    const response = await readUntilAborted(() => page(after), signal);
+    if (!response) break;
     items.push(...response.items);
     if (items.length > 5000) throw new RangeError("Runs of more than 5000 items are unsupported");
     if (response.nextCursor === null) break;
@@ -92,15 +106,15 @@ async function allPages<T>(
   return items;
 }
 
-function sleep(milliseconds: number, signal?: AbortSignal): Promise<void> {
+function sleep(milliseconds: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     const timer = setTimeout(done, milliseconds);
     function done() {
-      signal?.removeEventListener("abort", done);
+      signal.removeEventListener("abort", done);
       clearTimeout(timer);
       resolve();
     }
-    signal?.addEventListener("abort", done, { once: true });
+    signal.addEventListener("abort", done, { once: true });
   });
 }
 
@@ -122,59 +136,85 @@ export async function waitForResults(
   const judges = new Set(options.judgeScorerVersionIds ?? []);
   const wanted = options.subjectIds ? new Set(options.subjectIds) : undefined;
   const pins = [...new Set(options.scorerVersionIds)];
-  const deadline = Date.now() + timeout;
-  for (;;) {
-    const listed = await allPages((after) => client.listEvaluationItems(options.runId, { after }));
-    const items = listed
-      .filter((item) => !wanted || wanted.has(item.subjectId))
-      .map((item) => ({ id: item.id, subjectId: item.subjectId }));
-    const summaries = await allPages((after) => client.listResults(options.runId, { after }));
-    const found = new Map<string, string>();
-    for (const summary of summaries)
-      if (TERMINAL.has(summary.state))
-        found.set(`${summary.itemId}:${summary.scorerVersionId}`, summary.id);
-    const missing = items.flatMap((item) =>
-      pins.filter((pin) => !found.has(`${item.id}:${pin}`)).map((pin) => `${item.id}:${pin}`),
-    );
-    const complete = missing.length === 0 && (wanted === undefined || items.length === wanted.size);
-    if (complete || Date.now() >= deadline || options.signal?.aborted) {
-      const subjects = new Map(items.map((item) => [item.id, item.subjectId]));
-      const results: VerdictResult[] = [];
-      for (const item of items)
-        for (const pin of pins) {
-          const id = found.get(`${item.id}:${pin}`);
-          if (!id) continue;
-          const stored = await client.getResult(id);
-          // Only Hue's own flag on a skipped result marks it not applicable; the evidence alone
-          // never does, and a scored or errored result keeps its verdict whatever it carries.
-          const notApplicable = stored.state === "skipped" && stored.notApplicable === true;
-          const evidence = stored.evidence as { requires?: unknown; advisory?: unknown } | null;
-          // Any evaluator can write `advisory: true` in its evidence; only Hue's own judges'
-          // results are advisory, never as an error or with a metric that says it passed.
-          const advisory =
-            judges.has(stored.scorerVersionId) &&
-            stored.state !== "error" &&
-            evidence?.advisory === true &&
-            !(stored.state === "scored" && stored.metrics.some((metric) => "passed" in metric));
-          results.push({
-            id: stored.id,
-            itemId: stored.itemId,
-            subjectId: subjects.get(stored.itemId) ?? item.subjectId,
-            scorerVersionId: stored.scorerVersionId,
-            state: stored.state,
-            metrics: stored.state === "scored" ? stored.metrics : [],
-            explanation: stored.explanation ?? null,
-            error: stored.error ?? null,
-            notApplicable,
-            advisory,
-            ...(notApplicable && typeof evidence?.requires === "string"
-              ? { requires: evidence.requires }
-              : {}),
-          });
-        }
-      return { complete, items, results };
+  const deadline = performance.now() + timeout;
+  const budget = new AbortController();
+  const signal = options.signal ? AbortSignal.any([options.signal, budget.signal]) : budget.signal;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  function expire() {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) budget.abort();
+    else timer = setTimeout(expire, Math.min(Math.ceil(remaining), 2_147_483_647));
+  }
+  if (timeout > 0) expire();
+
+  let items: VerdictResults["items"] = [];
+  try {
+    for (;;) {
+      const listed = await allPages(
+        (after) => client.listEvaluationItems(options.runId, { after }, signal),
+        signal,
+      );
+      if (!signal.aborted || items.length === 0) {
+        items = listed
+          .filter((item) => !wanted || wanted.has(item.subjectId))
+          .map((item) => ({ id: item.id, subjectId: item.subjectId }));
+      }
+      const summaries = await allPages(
+        (after) => client.listResults(options.runId, { after }, signal),
+        signal,
+      );
+      if (signal.aborted) return { complete: false, items, results: [] };
+      const found = new Map<string, string>();
+      for (const summary of summaries)
+        if (TERMINAL.has(summary.state))
+          found.set(`${summary.itemId}:${summary.scorerVersionId}`, summary.id);
+      const missing = items.flatMap((item) =>
+        pins.filter((pin) => !found.has(`${item.id}:${pin}`)).map((pin) => `${item.id}:${pin}`),
+      );
+      const complete =
+        missing.length === 0 && (wanted === undefined || items.length === wanted.size);
+      if (complete || timeout === 0) {
+        const subjects = new Map(items.map((item) => [item.id, item.subjectId]));
+        const results: VerdictResult[] = [];
+        for (const item of items)
+          for (const pin of pins) {
+            const id = found.get(`${item.id}:${pin}`);
+            if (!id) continue;
+            const stored = await readUntilAborted(() => client.getResult(id, signal), signal);
+            if (!stored) return { complete: false, items, results };
+            // Only Hue's own flag on a skipped result marks it not applicable; the evidence alone
+            // never does, and a scored or errored result keeps its verdict whatever it carries.
+            const notApplicable = stored.state === "skipped" && stored.notApplicable === true;
+            const evidence = stored.evidence as { requires?: unknown; advisory?: unknown } | null;
+            // Any evaluator can write `advisory: true` in its evidence; only Hue's own judges'
+            // results are advisory, never as an error or with a metric that says it passed.
+            const advisory =
+              judges.has(stored.scorerVersionId) &&
+              stored.state !== "error" &&
+              evidence?.advisory === true &&
+              !(stored.state === "scored" && stored.metrics.some((metric) => "passed" in metric));
+            results.push({
+              id: stored.id,
+              itemId: stored.itemId,
+              subjectId: subjects.get(stored.itemId) ?? item.subjectId,
+              scorerVersionId: stored.scorerVersionId,
+              state: stored.state,
+              metrics: stored.state === "scored" ? stored.metrics : [],
+              explanation: stored.explanation ?? null,
+              error: stored.error ?? null,
+              notApplicable,
+              advisory,
+              ...(notApplicable && typeof evidence?.requires === "string"
+                ? { requires: evidence.requires }
+                : {}),
+            });
+          }
+        return { complete: complete && !signal.aborted, items, results };
+      }
+      await sleep(interval, signal);
     }
-    await sleep(Math.min(interval, Math.max(0, deadline - Date.now())), options.signal);
+  } finally {
+    clearTimeout(timer);
   }
 }
 

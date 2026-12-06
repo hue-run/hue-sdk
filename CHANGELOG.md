@@ -8,6 +8,13 @@ refuses to publish a version without a matching entry below.
 
 ## @hue-run/sdk (TypeScript)
 
+### Unreleased
+
+#### Fixed
+
+- `waitForResults` stops reading verdicts when cancelled or when its time budget expires. It
+  returns the results already fetched with `complete: false`. A budget of zero still reads once.
+
 ### [0.32.0] - 2026-12-04
 
 #### Breaking

@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import {
   collectExperimentVerdicts,
   compareVerdicts,
+  createEvaluationClient,
   HueApiError,
   metricPassed,
   summarizeVerdicts,
@@ -68,7 +69,7 @@ function run(options: { resultsAfterPolls?: number; itemCount?: number; pins?: n
       if (!found) throw new HueApiError(404);
       return found;
     },
-  } as unknown as EvaluationClient;
+  };
   return { runId, pins, items, client, calls, record };
 }
 
@@ -128,6 +129,109 @@ describe("waitForResults", () => {
       signal: controller.signal,
     });
     expect(aborted.complete).toBe(false);
+  });
+
+  test.each(["abort", "budget", "read once"] as const)(
+    "reads result details over HTTP: %s",
+    async (mode) => {
+      const fixture = run({ itemCount: 3 });
+      const pin = fixture.pins[0]!;
+      const stored = fixture.items.map(({ id }) => fixture.record(id, pin, {}));
+      const summaries = stored.map(({ id, itemId, scorerVersionId, state }) => ({
+        id,
+        itemId,
+        scorerVersionId,
+        state,
+      }));
+      const controller = new AbortController();
+      const detailReads: string[] = [];
+      const lists: string[] = [];
+      const runPath = `/api/v1/evaluation-runs/${fixture.runId}`;
+      const budget = 1000;
+      const secondAborted = Promise.withResolvers<boolean>();
+      const server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(request) {
+          const { pathname } = new URL(request.url);
+          if (pathname === `${runPath}/items` || pathname === `${runPath}/results`) {
+            lists.push(pathname);
+            return Response.json({
+              items: pathname.endsWith("/items") ? fixture.items : summaries,
+              nextCursor: null,
+            });
+          }
+          const result = stored.find(({ id }) => pathname === `/api/v1/evaluation-results/${id}`);
+          if (!result) return new Response(null, { status: 404 });
+          detailReads.push(result.id);
+          if (result !== stored[1] || mode === "read once") return Response.json(result);
+          return new Promise<Response>((resolve) => {
+            const fallback = setTimeout(() => finish(false), budget * 2);
+            function finish(aborted: boolean) {
+              clearTimeout(fallback);
+              secondAborted.resolve(aborted);
+              resolve(Response.json(result));
+            }
+            request.signal.addEventListener("abort", () => finish(true), { once: true });
+            if (mode === "abort") controller.abort();
+          });
+        },
+      });
+      try {
+        const client = createEvaluationClient({
+          apiKey: "synthetic-key",
+          baseUrl: server.url.origin,
+        });
+        const result = await waitForResults(client, {
+          runId: fixture.runId,
+          scorerVersionIds: fixture.pins,
+          timeoutMillis: mode === "read once" ? 0 : mode === "budget" ? budget : 30_000,
+          signal: controller.signal,
+        });
+        const ids = stored.map(({ id }) => id);
+        expect(lists).toEqual([`${runPath}/items`, `${runPath}/results`]);
+        expect(result.items).toEqual(fixture.items.map(({ id, subjectId }) => ({ id, subjectId })));
+        expect({
+          complete: result.complete,
+          returned: result.results.map(({ id }) => id),
+          requested: detailReads,
+        }).toEqual(
+          mode === "read once"
+            ? { complete: true, returned: ids, requested: ids }
+            : { complete: false, returned: ids.slice(0, 1), requested: ids.slice(0, 2) },
+        );
+        if (mode !== "read once") expect(await secondAborted.promise).toBe(true);
+      } finally {
+        await server.stop(true);
+      }
+    },
+  );
+
+  test("makes no requests with an already-aborted signal", async () => {
+    const fixture = run();
+    expect(
+      await waitForResults(fixture.client, {
+        runId: fixture.runId,
+        scorerVersionIds: fixture.pins,
+        signal: AbortSignal.abort(),
+      }),
+    ).toEqual({ complete: false, items: [], results: [] });
+    expect(fixture.calls).toEqual({ items: 0, results: 0, reads: 0 });
+  });
+
+  test("propagates a detail request failure when not cancelled", async () => {
+    const fixture = run({ itemCount: 1 });
+    fixture.record(fixture.items[0]!.id, fixture.pins[0]!, {});
+    const failure = new HueApiError(404);
+    const client = {
+      ...fixture.client,
+      getResult: async () => {
+        throw failure;
+      },
+    };
+    await expect(
+      waitForResults(client, { runId: fixture.runId, scorerVersionIds: fixture.pins }),
+    ).rejects.toBe(failure);
   });
 
   test("restricts the wait to the requested subjects and needs every pin per item", async () => {
