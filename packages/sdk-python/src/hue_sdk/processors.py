@@ -356,14 +356,14 @@ class _BoundedProcessor:
                 self._closed = True
                 self._condition.notify_all()
 
-    def shutdown(self) -> None:
+    def shutdown(self, timeout_millis: float = 30_000) -> None:
         if self._pid != os.getpid():
             return
         self.stop_accepting()
         # The records are sent; pending uploads are not waited for here. A provider shuts its
         # processors down one after another, so a wait here would hold every processor after
         # this one: the client's own shutdown gives them their grace once its processors stop.
-        self._worker.join(timeout=30)
+        self._worker.join(timeout=timeout_millis / 1000)
 
 
 class _LiveSpan:

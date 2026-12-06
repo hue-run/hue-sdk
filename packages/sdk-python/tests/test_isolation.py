@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import os
 import signal
 import subprocess
@@ -710,7 +709,6 @@ def test_export_suppression_prevents_http_and_diagnostic_feedback(
 ):
     import requests
     from opentelemetry.context import _SUPPRESS_INSTRUMENTATION_KEY, get_value
-    from opentelemetry.sdk._logs import LoggingHandler
 
     # Records are identified by log body below; metadata-only mode drops bodies at export.
     hue = Hue(receiver.url, KEY, capture_content=True, export_timeout_seconds=0.1)
@@ -719,9 +717,7 @@ def test_export_suppression_prevents_http_and_diagnostic_feedback(
     original_export = processor._exporter._delegate.export
     original_ready = type(processor._exporter).ready
     http_contexts, exporter_contexts, ready_contexts = [], [], []
-    diagnostic = logging.Logger("synthetic-exporter-diagnostic")
-    handler = LoggingHandler(logger_provider=hue.logger_provider)
-    diagnostic.addHandler(handler)
+    diagnostic = hue.logger_provider.get_logger("synthetic-exporter-diagnostic")
 
     def instrumented_request(session, method, url, **kwargs):
         suppressed = bool(get_value(_SUPPRESS_INSTRUMENTATION_KEY))
@@ -735,7 +731,7 @@ def test_export_suppression_prevents_http_and_diagnostic_feedback(
 
     def export_with_diagnostic(batch):
         exporter_contexts.append(bool(get_value(_SUPPRESS_INSTRUMENTATION_KEY)))
-        diagnostic.error("synthetic exporter diagnostic")
+        diagnostic.emit(body="synthetic exporter diagnostic")
         return original_export(batch)
 
     def ready(exporter):
@@ -770,8 +766,6 @@ def test_export_suppression_prevents_http_and_diagnostic_feedback(
         assert names == ["business-0", "business-1"]
     finally:
         hue.shutdown_safe()
-        diagnostic.removeHandler(handler)
-        handler.close()
 
 
 @pytest.mark.parametrize("signal", ["traces", "logs"])
@@ -1110,7 +1104,7 @@ def test_queued_log_owns_nested_body_and_attributes_after_emit(receiver):
         def on_emit(self, log_record):
             self.record = log_record.log_record
 
-        def shutdown(self):
+        def shutdown(self, timeout_millis=30_000):
             pass
 
         def force_flush(self, timeout_millis=30000):

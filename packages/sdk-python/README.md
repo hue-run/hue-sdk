@@ -413,9 +413,10 @@ placeholder and its observed byte count rather than body text. The span also lis
 content key in its `hue.truncated` attribute. The span remains present. HTTP bodies are not uploaded
 as oversized span values.
 
-OpenTelemetry's configured attribute limits still apply. Accepted body values shortened by those
-limits carry structured cut markers, while dropped attributes remain missing. URL rewrites that
-exceed the source attribute limit are omitted rather than expanded or restored.
+OpenTelemetry's configured attribute limits still apply. When a span is full, Hue's HTTP capture
+writes replace older attributes without increasing the count. Accepted body values shortened by
+the value limit carry structured cut markers, while dropped attributes remain missing. URL
+rewrites that exceed the source attribute limit are omitted rather than expanded or restored.
 
 Unbuffered request streams remain unread and record no request body. Request body-size attributes
 require a known byte count. Capture never reads a response stream ahead of its consumer.
@@ -457,6 +458,13 @@ in the child to enable its capture and exporter lifecycle.
 Pass an existing `opentelemetry.sdk.trace.TracerProvider` through `tracer_provider=provider` to add Hue's exporter, and an existing `opentelemetry.sdk._logs.LoggerProvider` through `logger_provider=` when the application already owns one. A provider Hue creates for the other signal reuses the borrowed provider's resource, so spans and correlated logs report the same `service.name`; `service_name` applies only when Hue creates both providers. Hue's processor then exports every span that ends on that provider, the same default as other OpenTelemetry exporters, plus [placeholders](#live-spans) for its running Hue and AI spans; wrap the processor if only part of the provider's spans should reach Hue, and forward `on_start` only for spans whose `on_end` the wrapper forwards unchanged. Session/user identifiers from `hue.context()` are stamped on Hue helper spans only. Hue does not call `set_tracer_provider`. It exposes `hue.tracer_provider`, `hue.tracer` and `hue.logger_provider` for explicit integration. `shutdown()` closes Hue's processors; borrowed providers and their other processors stay usable. Finish traced work before shutting Hue down: spans ending or external records emitted afterward increment Hue's dropped-record counters, including emissions through a borrowed provider. New Hue helpers after shutdown are no-ops. Do not repeatedly attach Hue clients to one long-lived provider: OTel has no public processor-removal API. Create one client per provider lifecycle.
 
 An instrumentor that accepts `tracer_provider` can receive `hue.tracer_provider`; follow that instrumentor's own capture/redaction configuration. OpenInference and other OTel instrumentors are optional dependencies, not implicitly enabled. Hue's export path strips their recognized content attributes when `capture_content` is `False`, but configure their own capture controls as well: unrecognized custom keys pass through, and the instrumentor may still send content to other exporters. The optional compatibility group pins **OpenAI 3.34.0**, **OpenInference OpenAI 0.1.65** and its resolved **OpenInference instrumentation 0.1.71**. A synthetic HTTP streaming response verifies parentage, canonical model/usage attributes and enabled/disabled message capture with `TraceConfig(enable_genai_semconv=True, hide_inputs=..., hide_outputs=..., hide_input_messages=..., hide_output_messages=...)`. This is a tested adapter combination, not a claim about all OpenAI APIs or live-provider compatibility. See the [instrumentor's official source](https://github.com/Arize-ai/openinference/tree/main/python/instrumentation/openinference-instrumentation-openai). See the [Python integration guide](https://docs.hue.run/sdks/python) for application setup.
+
+Starting in OpenTelemetry 1.46, the default tracer provider logs span processor exceptions
+to `opentelemetry.sdk.trace` and continues to the next processor. Hue counts exceptions
+that reach its helpers, not errors OpenTelemetry handles itself. `force_flush()` reports
+Hue's queue, export and observed instrumentation failures. To confirm that specific spans
+or fields were stored, use
+[`verify_trace()`](#confirm-a-trace-reached-hue).
 
 ## Local development without a Hue account
 
