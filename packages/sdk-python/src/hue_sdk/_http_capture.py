@@ -21,7 +21,7 @@ from urllib.parse import parse_qsl, urlsplit, urlunsplit
 from opentelemetry import trace
 from opentelemetry.trace import SpanKind, Status, StatusCode
 
-from ._http_bounds import mark_cut, remember_span
+from ._http_bounds import mark_cut, remember_span, set_http_attribute
 from ._http_compression import decode_body, supported_encodings
 from ._http_identity import sanitize_http_url
 from ._http_scope import client_scope, is_stale_span, model_for, scope_for
@@ -313,8 +313,8 @@ class Exchange:
                         "http.request.header." + key.replace("-", "_"), scrub_credential_text(value)
                     )
                     if clean is not None:
-                        self.span.set_attribute(
-                            "http.request.header." + key.replace("-", "_"), clean
+                        set_http_attribute(
+                            self.span, "http.request.header." + key.replace("-", "_"), clean
                         )
             client._instrument(lambda: self._input(request, query))
 
@@ -343,9 +343,9 @@ class Exchange:
             if len(encoded.encode("utf-8")) > self.cap:
                 self._marker(key, len(encoded.encode("utf-8")))
                 return
-            self.span.set_attribute(key, encoded)
+            set_http_attribute(self.span, key, encoded)
             mime_key = key.partition(".")[0] + ".mime_type"
-            self.span.set_attribute(mime_key, "application/json")
+            set_http_attribute(self.span, mime_key, "application/json")
             stored = getattr(self.span, "attributes", None) or {}
             if key in stored and (
                 stored[key] != encoded or stored.get(mime_key) != "application/json"
@@ -360,13 +360,15 @@ class Exchange:
 
     def _list_cut(self, key: str) -> None:
         listed = (getattr(self.span, "attributes", None) or {}).get(TRUNCATED_KEY)
-        self.span.set_attribute(TRUNCATED_KEY, with_truncated_keys(listed, [key]))
+        set_http_attribute(self.span, TRUNCATED_KEY, with_truncated_keys(listed, [key]))
 
     def _marker(self, key: str, size: int) -> None:
         # The Hue processor promotes this explicit cut to a structured OTLP placeholder.
         mark_cut(self.span, key, size)
-        self.span.set_attribute(key, json.dumps(truncated_marker(size), separators=(",", ":")))
-        self.span.set_attribute(key.partition(".")[0] + ".mime_type", "application/json")
+        set_http_attribute(
+            self.span, key, json.dumps(truncated_marker(size), separators=(",", ":"))
+        )
+        set_http_attribute(self.span, key.partition(".")[0] + ".mime_type", "application/json")
         self._list_cut(key)
 
     def _input(self, request: Request, query: str) -> None:
@@ -374,13 +376,13 @@ class Exchange:
         body = request.body
         if type(body) is str:
             size = _byte_size(body)
-            self.span.set_attribute("http.request.body.size", size)
+            set_http_attribute(self.span, "http.request.body.size", size)
             if size > self.cap:
                 self._value("input.value", truncated_marker(size), cut=True)
                 return
             body = body.encode("utf-8")
         if isinstance(body, (bytes, bytearray, memoryview)):
-            self.span.set_attribute("http.request.body.size", len(body))
+            set_http_attribute(self.span, "http.request.body.size", len(body))
         if len(query) > self.cap:
             self._value("input.value", truncated_marker(_byte_size(query)), cut=True)
             return
@@ -418,10 +420,10 @@ class Exchange:
             "",
             "identity",
         }
-        self.span.set_attribute("http.response.status_code", status)
+        set_http_attribute(self.span, "http.response.status_code", status)
         if status >= 500:
             self.span.set_status(Status(StatusCode.ERROR))
-            self.span.set_attribute("error.type", str(status))
+            set_http_attribute(self.span, "error.type", str(status))
         if self.bodies:
             for key in _BEHAVIOR_HEADERS:
                 if key in self.headers:
@@ -430,7 +432,7 @@ class Exchange:
                         name, scrub_credential_text(self.headers[key])
                     )
                     if clean is not None:
-                        self.span.set_attribute(name, clean)
+                        set_http_attribute(self.span, name, clean)
 
     def observe(self, data: bytes | memoryview) -> None:
         if self.client._pid != os.getpid():
@@ -457,7 +459,7 @@ class Exchange:
             self.done = True
         try:
             if self.size or complete:
-                self.span.set_attribute("http.response.body.size", self.size)
+                set_http_attribute(self.span, "http.response.body.size", self.size)
             if (
                 self.bodies
                 and _text_type(self.headers.get("content-type", ""))
@@ -497,7 +499,7 @@ class Exchange:
         if self.client._pid != os.getpid():
             return
         try:
-            self.span.set_attribute("error.type", type(error).__name__)
+            set_http_attribute(self.span, "error.type", type(error).__name__)
             self.span.set_status(Status(StatusCode.ERROR))
         except Exception:
             self.client._record_issue()

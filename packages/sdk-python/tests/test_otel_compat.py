@@ -18,7 +18,7 @@ from opentelemetry.context import (
     set_value,
 )
 
-from hue_sdk import _otel_compat
+from hue_sdk import Hue, _otel_compat
 
 # OpenTelemetry's own SDK modules bind the suppression key at import time. Import them before
 # removing the key so only Hue's import path sees an opentelemetry-api release without it.
@@ -37,6 +37,15 @@ def _run(script: str, **env: str) -> subprocess.CompletedProcess[str]:
         capture_output=True,
         text=True,
     )
+
+
+def test_owned_logger_provider_shuts_down_without_logs(receiver):
+    hue = Hue(receiver.url, "synthetic-compat-key", capture_content=False, live_spans=False)
+    with hue.span("shutdown-probe"):
+        pass
+    assert hue.force_flush()
+    assert hue.shutdown()
+    assert [span.name for span in receiver.spans()] == ["shutdown-probe"]
 
 
 def test_export_context_marks_hue_work_and_otel_suppression():

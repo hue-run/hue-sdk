@@ -871,9 +871,18 @@ try {
       "prepare actual fixture Git worktree",
     );
     if (fixture.kind === "flask-uv") {
+      // The published 0.2.2 wheel predates OpenTelemetry's 1.46 shutdown API.
+      // Use its certified OpenTelemetry versions without changing the wheel under test.
       await writeFile(
         join(fixture.root, "pyproject.toml"),
-        '[project]\nname = "setup-acceptance"\nversion = "0.0.0"\ndependencies = ["flask==3.1.2", "hue-run==0.2.2"]\n',
+        `[project]
+name = "setup-acceptance"
+version = "0.0.0"
+dependencies = ["flask==3.1.2", "hue-run==0.2.2"]
+
+[tool.uv]
+constraint-dependencies = ["opentelemetry-sdk==1.44.0", "opentelemetry-exporter-otlp-proto-http==1.44.0"]
+`,
       );
       await writeFile(
         join(fixture.root, "app.py"),

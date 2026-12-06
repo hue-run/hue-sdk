@@ -230,6 +230,46 @@ def test_borrowed_sdk_cuts_remain_structured_without_restoring_dropped_attribute
         provider.shutdown()
 
 
+def test_http_capture_admits_complete_bodies_on_a_full_span(receiver, http_echo):
+    max_attributes = 8
+    provider = TracerProvider(
+        shutdown_on_exit=False, span_limits=SpanLimits(max_attributes=max_attributes)
+    )
+    other = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(other))
+    url = http_echo + "/echo"
+    body = b'{"item":42}'
+    try:
+        with Hue(receiver.url, "synthetic-full-span-key", tracer_provider=provider) as hue:
+            with provider.get_tracer("third-party-http").start_as_current_span(
+                "POST",
+                kind=SpanKind.CLIENT,
+                attributes={
+                    **{f"filler.{index}": index for index in range(max_attributes - 2)},
+                    "http.request.method": "POST",
+                    "url.full": url,
+                },
+            ) as source:
+                assert len(source.attributes) == max_attributes
+                response = requests.post(
+                    url, data=body, headers={"Content-Type": "application/json"}
+                )
+                assert response.content == body
+            assert hue.force_flush()
+        (original,) = other.get_finished_spans()
+        (wire,) = [span for span in receiver.spans() if span.end_time_unix_nano]
+        assert wire.span_id == original.context.span_id.to_bytes(8, "big")
+        fields = {item.key: item.value.string_value for item in wire.attributes}
+        for key in ("input", "output"):
+            assert fields[f"{key}.value"] == body.decode()
+            assert fields[f"{key}.mime_type"] == "application/json"
+        assert len(original.attributes) == max_attributes
+        assert set(fields) <= set(original.attributes)
+        assert wire.dropped_attributes_count == original.dropped_attributes > 0
+    finally:
+        provider.shutdown()
+
+
 def test_sdk_cut_facts_follow_the_source_span_lifetime_and_effective_policy():
     provider = TracerProvider(
         shutdown_on_exit=False,

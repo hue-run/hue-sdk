@@ -2294,6 +2294,8 @@ No registry release is claimed until publication and registry acceptance complet
 
 #### Fixed
 
+- Restore correlated log export and clean shutdown with OpenTelemetry 1.46.
+- Preserve captured HTTP span fields when OpenTelemetry 1.46 reaches its attribute count limit.
 - `run_experiment` recovers an already-finished evaluation run from a fresh checkpoint
   directory without sending a second finish request.
 
