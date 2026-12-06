@@ -77,8 +77,10 @@ Hue-executed pins such as `world_outcome` need no local callback; pass `localSco
 bound `local_code` pins.
 
 Hue grades `world_outcome` pins after the world seals, so the runner's report precedes the
-verdicts. `waitForResults(client, { runId, scorerVersionIds, subjectIds, timeoutMillis })` polls
-until every item has a terminal result for every pin or the budget elapses (`complete: false`);
+verdicts. `waitForResults(client, { runId, scorerVersionIds, subjectIds, timeoutMillis, signal })`
+polls until every item has a terminal result for every pin, then reads the full results. If the
+budget expires or the signal aborts, it stops reading and returns the results it already fetched
+with `complete: false`. Set `timeoutMillis: 0` to read once without polling or a time budget.
 `summarizeVerdicts` turns results into per-case rows with `passed` and totals; a result Hue marks
 `notApplicable` (the evaluator has no outcome criteria or conversion rubric to grade in that case)
 neither passes nor fails its case and is listed in the row's `notApplicable`, and a case no pinned
