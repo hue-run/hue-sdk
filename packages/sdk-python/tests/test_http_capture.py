@@ -5,12 +5,14 @@ import gzip
 import importlib
 import io
 import json
+import logging
 import subprocess
 import sys
 import urllib.request
 import zlib
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.metadata import version
 from threading import Event, Thread
 from urllib.parse import urlsplit
 
@@ -20,6 +22,7 @@ from opentelemetry import trace
 from opentelemetry.context import Context, attach, detach
 from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
 from opentelemetry.trace import NonRecordingSpan, SpanContext, SpanKind, TraceFlags
+from packaging.version import Version
 
 from hue_sdk import Hue
 from hue_sdk._otel_compat import export_context, instrumentation_suppressed
@@ -666,6 +669,17 @@ def test_failing_redactor_omits_http_content_without_changing_response(receiver,
     assert b"synthetic-user" not in payload and b"synthetic-item" not in payload
 
 
+def test_rejected_http_span_fails_flush_without_changing_response(receiver, app):
+    receiver.reply(403)
+    with Hue(receiver.url, "synthetic-http-key", live_spans=False) as hue:
+        assert requests.get(app.url + "/rejected").content == BODY
+        assert not hue.force_flush()
+        assert hue.export_status.failed_trace_batches == 1
+        assert hue.export_status.instrumentation_failures == 0
+    (span,) = http_spans(receiver)
+    assert json.loads(attributes(span)["output.value"]) == PAYLOAD
+
+
 @pytest.mark.parametrize("policy", ({}, {"capture_content": False}, {"capture_http_bodies": False}))
 def test_redactor_http_rpc_is_suppressed_without_hiding_application_http(receiver, app, policy):
     target = app.url + "/target?private=synthetic-target-query-private"
@@ -1307,11 +1321,14 @@ def test_redirects_record_each_actual_wire_url_and_status(receiver, app, kind):
 @pytest.mark.parametrize("kind", ("requests", "httpx", "httpx2"))
 @pytest.mark.parametrize("failure", (False, True))
 def test_foreign_processor_error_preserves_http_result_or_original_error(
-    receiver, app, monkeypatch, kind, failure
+    receiver, app, caplog, monkeypatch, kind, failure
 ):
+    processor_error = RuntimeError("synthetic-processor-failure")
+    caplog.set_level(logging.ERROR, logger="opentelemetry.sdk.trace")
+
     class BrokenProcessor(SpanProcessor):
         def on_end(self, _span):
-            raise RuntimeError("synthetic-processor-failure")
+            raise processor_error
 
     provider = TracerProvider(shutdown_on_exit=False)
     provider.add_span_processor(BrokenProcessor())
@@ -1347,8 +1364,32 @@ def test_foreign_processor_error_preserves_http_result_or_original_error(
                             assert caught.value is error
                         else:
                             assert client.get(app.url + "/processor").content == BODY
-                assert not hue.force_flush()
-                assert hue.export_status.instrumentation_failures >= 1
+                flushed = hue.force_flush()
+                issues = hue.export_status.instrumentation_failures
+                diagnostics = [
+                    record
+                    for record in caplog.records
+                    if record.name == "opentelemetry.sdk.trace"
+                    and record.exc_info is not None
+                    and record.exc_info[1] is processor_error
+                ]
+                # OpenTelemetry 1.46 began catching callback errors and continuing fanout.
+                if Version(version("opentelemetry-sdk")) >= Version("1.46"):
+                    assert flushed
+                    assert issues == 0
+                    assert len(diagnostics) == 1
+                    (span,) = http_spans(receiver)
+                    fields = attributes(span)
+                    if failure:
+                        assert fields["error.type"] == type(error).__name__
+                        assert "output.value" not in fields
+                    else:
+                        assert json.loads(fields["output.value"]) == PAYLOAD
+                else:
+                    assert not flushed
+                    assert issues == 1
+                    assert not diagnostics
+                    assert not receiver.spans()
     finally:
         provider.shutdown()
 
