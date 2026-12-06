@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import {
   collectExperimentVerdicts,
   compareVerdicts,
+  createEvaluationClient,
   HueApiError,
   metricPassed,
   summarizeVerdicts,
@@ -68,11 +69,144 @@ function run(options: { resultsAfterPolls?: number; itemCount?: number; pins?: n
       if (!found) throw new HueApiError(404);
       return found;
     },
-  } as unknown as EvaluationClient;
+  };
   return { runId, pins, items, client, calls, record };
 }
 
 describe("waitForResults", () => {
+  for (const filtered of [false, true]) {
+    test(`reads 5,010 paginated evaluator results for ${filtered ? "one subject" : "all subjects"}`, async () => {
+      const fixture = run({ itemCount: 2_505, pins: 2 });
+      const stored = fixture.items.flatMap((item) =>
+        fixture.pins.map((pin) => fixture.record(item.id, pin, {})),
+      );
+      const summaries = stored.map(({ id, itemId, scorerVersionId, state }) => ({
+        id,
+        itemId,
+        scorerVersionId,
+        state,
+      }));
+      const resultReads: string[] = [];
+      let resultPages = 0;
+      const path = `/api/v1/evaluation-runs/${fixture.runId}`;
+      const server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const url = new URL(request.url);
+          const rows =
+            url.pathname === `${path}/items`
+              ? fixture.items
+              : url.pathname === `${path}/results`
+                ? summaries
+                : undefined;
+          if (rows) {
+            if (rows === summaries) resultPages++;
+            const after = url.searchParams.get("after");
+            const start = after === null ? 0 : rows.findIndex((row) => row.id === after) + 1;
+            if (after !== null && start === 0) return new Response(null, { status: 400 });
+            const limit = Number(url.searchParams.get("limit") ?? 50);
+            const items = rows.slice(start, start + limit);
+            return Response.json({
+              items,
+              nextCursor: start + limit < rows.length ? items.at(-1)!.id : null,
+            });
+          }
+          if (!url.pathname.startsWith("/api/v1/evaluation-results/"))
+            return new Response(null, { status: 404 });
+          const id = url.pathname.split("/").at(-1)!;
+          resultReads.push(id);
+          return Response.json(await fixture.client.getResult(id));
+        },
+      });
+      try {
+        const client = createEvaluationClient({
+          apiKey: "synthetic-evaluation-key",
+          baseUrl: server.url.origin,
+          maxAttempts: 1,
+        });
+        const last = fixture.items.at(-1)!;
+        const verdict = await waitForResults(client, {
+          runId: fixture.runId,
+          scorerVersionIds: fixture.pins,
+          subjectIds: filtered ? [last.subjectId] : undefined,
+          timeoutMillis: 0,
+        });
+        const expectedItems = filtered ? [last] : fixture.items;
+        const expectedIds = (filtered ? summaries.slice(-2) : summaries).map(({ id }) => id);
+        expect(verdict.complete).toBe(true);
+        expect(verdict.items).toEqual(
+          expectedItems.map(({ id, subjectId }) => ({ id, subjectId })),
+        );
+        expect(verdict.results.map(({ id }) => id)).toEqual(expectedIds);
+        expect(resultReads).toEqual(expectedIds);
+        expect(resultPages).toBe(101);
+      } finally {
+        server.stop(true);
+      }
+    }, 30_000);
+  }
+
+  test("still rejects more than 5,000 execution items", async () => {
+    const fixture = run({ itemCount: 5_001 });
+    await expect(
+      waitForResults(fixture.client, {
+        runId: fixture.runId,
+        scorerVersionIds: fixture.pins,
+        timeoutMillis: 0,
+      }),
+    ).rejects.toThrow("Runs of more than 5000 items are unsupported");
+    expect(fixture.calls.results).toBe(0);
+  });
+
+  test("bounds result rows independently of execution items", async () => {
+    const fixture = run();
+    const result = fixture.record(fixture.items[0]!.id, fixture.pins[0]!, {});
+    const client = {
+      ...fixture.client,
+      listResults: async () => ({
+        items: Array<StoredResult>(500_001).fill(result),
+        nextCursor: null,
+      }),
+    };
+    await expect(
+      waitForResults(client, {
+        runId: fixture.runId,
+        scorerVersionIds: fixture.pins,
+        timeoutMillis: 0,
+      }),
+    ).rejects.toThrow("Runs of more than 500000 result rows are unsupported");
+    expect(fixture.calls.reads).toBe(0);
+  });
+
+  test.each([
+    ["malformed cursor", "not-a-uuid", false, 1, "Expected a UUID"],
+    ["repeated cursor", randomUUID(), false, 2, "API pagination repeated a cursor"],
+    ["empty page with a cursor", randomUUID(), true, 1, "API pagination returned an empty page"],
+  ] as const)(
+    "rejects pagination with %s",
+    async (_name, nextCursor, empty, expectedPages, error) => {
+      const fixture = run();
+      const result = fixture.record(fixture.items[0]!.id, fixture.pins[0]!, {});
+      let pages = 0;
+      const client = {
+        ...fixture.client,
+        listResults: async () => {
+          if (++pages > expectedPages) throw new Error("Read too many result pages");
+          return { items: empty ? [] : [result], nextCursor };
+        },
+      };
+      await expect(
+        waitForResults(client, {
+          runId: fixture.runId,
+          scorerVersionIds: fixture.pins,
+          timeoutMillis: 0,
+        }),
+      ).rejects.toThrow(error);
+      expect(pages).toBe(expectedPages);
+    },
+  );
+
   test("waits until deferred results appear for every item and pin", async () => {
     const fixture = run({ resultsAfterPolls: 2 });
     for (const item of fixture.items) fixture.record(item.id, fixture.pins[0]!, {});

@@ -73,20 +73,27 @@ export interface VerdictResults {
 }
 
 const TERMINAL = new Set(["scored", "error", "skipped"]);
+const MAX_RUN_ITEMS = 5_000;
+const MAX_RUN_EVALUATORS = 100;
 
 async function allPages<T>(
   page: (after?: string) => Promise<{ items: T[]; nextCursor: string | null }>,
+  kind: "items" | "result rows" = "items",
 ): Promise<T[]> {
+  const maximum = kind === "items" ? MAX_RUN_ITEMS : MAX_RUN_ITEMS * MAX_RUN_EVALUATORS;
   const items: T[] = [];
   const cursors = new Set<string>();
   let after: string | undefined;
   do {
     const response = await page(after);
-    items.push(...response.items);
-    if (items.length > 5000) throw new RangeError("Runs of more than 5000 items are unsupported");
+    if (items.length + response.items.length > maximum)
+      throw new RangeError(`Runs of more than ${maximum} ${kind} are unsupported`);
+    for (const item of response.items) items.push(item);
     if (response.nextCursor === null) break;
     after = uuid(response.nextCursor);
     if (cursors.has(after)) throw new Error("API pagination repeated a cursor");
+    if (response.items.length === 0)
+      throw new Error("API pagination returned an empty page with a cursor");
     cursors.add(after);
   } while (after !== undefined);
   return items;
@@ -128,7 +135,10 @@ export async function waitForResults(
     const items = listed
       .filter((item) => !wanted || wanted.has(item.subjectId))
       .map((item) => ({ id: item.id, subjectId: item.subjectId }));
-    const summaries = await allPages((after) => client.listResults(options.runId, { after }));
+    const summaries = await allPages(
+      (after) => client.listResults(options.runId, { after }),
+      "result rows",
+    );
     const found = new Map<string, string>();
     for (const summary of summaries)
       if (TERMINAL.has(summary.state))
