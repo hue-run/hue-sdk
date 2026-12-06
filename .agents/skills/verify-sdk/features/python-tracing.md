@@ -89,6 +89,9 @@ Preconditions:
   later HTTP after a scope closes in another task. Repeat from the installed wheel, including
   Python 3.10. These checks use synthetic
   HTTP endpoints and establish no live-provider compatibility claim.
+  On OpenTelemetry 1.45 and 1.46, run installed-wheel
+  `pytest tests/test_http_capture.py -k 'foreign_processor_error or failing_redactor or rejected_http_span'`.
+  Check HTTP results and exceptions, OTLP span delivery, and which SDK reports the failure.
 - **HTTP identity (`py-http-identity`).** Run `uv run --frozen --all-groups pytest tests/test_http_identity.py`.
   Check real requests and HTTPX consumer bytes, default and metadata-only policies, redacted path
   credentials and preserved business IDs. Borrowed stable and legacy URLs use the canonical URL

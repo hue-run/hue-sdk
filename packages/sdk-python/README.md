@@ -459,6 +459,13 @@ Pass an existing `opentelemetry.sdk.trace.TracerProvider` through `tracer_provid
 
 An instrumentor that accepts `tracer_provider` can receive `hue.tracer_provider`; follow that instrumentor's own capture/redaction configuration. OpenInference and other OTel instrumentors are optional dependencies, not implicitly enabled. Hue's export path strips their recognized content attributes when `capture_content` is `False`, but configure their own capture controls as well: unrecognized custom keys pass through, and the instrumentor may still send content to other exporters. The optional compatibility group pins **OpenAI 3.34.0**, **OpenInference OpenAI 0.1.65** and its resolved **OpenInference instrumentation 0.1.71**. A synthetic HTTP streaming response verifies parentage, canonical model/usage attributes and enabled/disabled message capture with `TraceConfig(enable_genai_semconv=True, hide_inputs=..., hide_outputs=..., hide_input_messages=..., hide_output_messages=...)`. This is a tested adapter combination, not a claim about all OpenAI APIs or live-provider compatibility. See the [instrumentor's official source](https://github.com/Arize-ai/openinference/tree/main/python/instrumentation/openinference-instrumentation-openai). See the [Python integration guide](https://docs.hue.run/sdks/python) for application setup.
 
+Starting in OpenTelemetry 1.46, the default tracer provider logs span processor exceptions
+to `opentelemetry.sdk.trace` and continues to the next processor. Hue counts exceptions
+that reach its helpers, not errors OpenTelemetry handles itself. `force_flush()` reports
+Hue's queue, export and observed instrumentation failures. To confirm that specific spans
+or fields were stored, use
+[`verify_trace()`](#confirm-a-trace-reached-hue).
+
 ## Local development without a Hue account
 
 Hue speaks standard OTLP, so any local collector works. Point `base_url` at a loopback receiver that accepts `/api/v1/otlp/v1/traces` and `/api/v1/otlp/v1/logs` (for example an OpenTelemetry Collector `otlp` receiver with `http.traces_url_path` and `logs_url_path` set to those paths, forwarding to Jaeger or the debug exporter) and pass any placeholder `api_key`; HTTP is allowed for loopback origins. `validate_project()` and `verify_trace()` are Hue-only diagnostics and are not available against a generic collector. Set `live_spans=False` so Hue-specific placeholders do not reach the collector's other destinations.
