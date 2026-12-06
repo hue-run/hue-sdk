@@ -4286,6 +4286,56 @@ describe("hue eval --repeat", () => {
     }
   });
 
+  test.each([
+    { cases: 500, only: [], selected: 500, executions: 5000, status: 0 },
+    { cases: 501, only: [], selected: 501, executions: 5010, status: 1 },
+    { cases: 501, only: ["--only", "answer-500"], selected: 1, executions: 10, status: 0 },
+  ])(
+    "--check reports $executions selected executions and exits $status without writes",
+    async ({ cases, only, selected, executions, status }) => {
+      const f = hueStandIn({ answerOnlyScenario: true, answerOnlyCases: cases - 1 });
+      const cwd = await mkdtemp(join(tmpdir(), "hue-cli-eval-check-"));
+      try {
+        const args = [
+          "--set",
+          "Refund flow",
+          "--command",
+          "false",
+          "--origin",
+          f.baseUrl,
+          "--repeat",
+          "10",
+          "--check",
+          ...only,
+        ];
+        const json = await hue([...args, "--json"], { cwd });
+        expect(f.calls.requests.every((request) => request.startsWith("GET "))).toBe(true);
+        expect(await readdir(cwd)).toEqual([]);
+        expect(JSON.parse(json.stdout).check).toMatchObject({
+          ok: status === 0,
+          selection: { cases: selected },
+          executions,
+        });
+        expect(json.status).toBe(status);
+        if (status === 1) {
+          const text = await hue(args, { cwd });
+          expect(text.status).toBe(1);
+          expect(text.stdout).not.toContain("Check passed");
+          expect(json.stderr).toContain(text.stderr);
+          expect(text.stderr).toContain("5010 executions");
+          expect(text.stderr).toContain("5000");
+          expect(text.stderr).toContain("--repeat");
+          expect(text.stderr).toContain("--only");
+          expect(f.calls.requests.every((request) => request.startsWith("GET "))).toBe(true);
+          expect(await readdir(cwd)).toEqual([]);
+        }
+      } finally {
+        f.stop();
+        await rm(cwd, { recursive: true, force: true });
+      }
+    },
+  );
+
   test("usage errors: --worker, a bound out of range, --min-pass-rate alone and --ci", async () => {
     const f = hueStandIn();
     const cwd = await workspace();

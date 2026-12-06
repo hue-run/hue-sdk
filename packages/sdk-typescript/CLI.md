@@ -1300,7 +1300,9 @@ per repetition with its `repetition`, `executionId` and `reply`. `totals` has `c
 `passedEveryRepetition`, `executions`, `passes`, `scored` and `passRate`; the document also has
 `repetitions` and `minPassRate`. `--baseline` compares each case's passes out of its repetitions,
 for example `refund: 3/5 -> 5/5 (improved)`; a run without repetitions counts as 1/1 or 0/1.
-`--check` prints how many executions the run would start.
+With `--repeat` above 1, `--check` prints the execution count for the selected cases. If that
+count exceeds 5,000, it exits 1 without starting a run and reports `check.ok: false` in JSON.
+Lower `--repeat` or select fewer cases with `--only`.
 
 `--repeat` is part of the run's checkpoint identity, so an interrupted run resumes only with the
 same value; `--min-pass-rate` is not. `--worker` refuses `--repeat`, since Hue sets a launched
