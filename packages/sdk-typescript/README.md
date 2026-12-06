@@ -1185,9 +1185,11 @@ the record is sent first and its bytes follow:
    with the project key. Hue answers that it already stores the value under the trace, and nothing
    is uploaded, or with a presigned URL.
 3. The bytes go straight to the project's evidence store in one `PUT` to that URL, with exactly the
-   headers Hue signed and never the project key (over HTTPS, or plain HTTP to a loopback store or
-   with `allowInsecureHttp`), and
-   the upload is confirmed with `POST /api/v1/otlp/blobs/complete`. A PUT the store answers with
+   headers Hue signed and never the project key, and the upload is confirmed with
+   `POST /api/v1/otlp/blobs/complete`. The URL must be on the configured Hue origin, where the PUT
+   connects to the address the reservation reached, or HTTPS to a host whose every address is
+   public, where the PUT connects only to the addresses checked. Any other URL fails the value.
+   `allowInsecureHttp` applies to the Hue origin only. A PUT the store answers with
    412 (the same value uploaded at the same time by another span) counts as stored.
 
 Hue stores the value under the trace, so the trace's retention, deletion and erasure cover it, and

@@ -1,5 +1,6 @@
 import { z } from "zod/v4";
 import { isLoopbackHost, validateOptions } from "../config.js";
+import { linkTarget, pinnedFetch } from "../signed-url.js";
 import type { ProjectConnection } from "../types.js";
 import { json, uuid, valueBounds } from "./json.js";
 import { MediaClient } from "./media.js";
@@ -613,14 +614,20 @@ export class EvaluationClient {
     if (byteSize !== undefined) headers["content-length"] = String(byteSize);
     let response: Response;
     try {
-      response = await fetch(uploadUrl, {
+      const target = await linkTarget(new URL(uploadUrl), this.baseUrl);
+      if (!target) throw new HueApiError();
+      const init: RequestInit = {
         method: "PUT",
         headers,
         body,
         ...(byteSize !== undefined ? { duplex: "half" } : {}),
         redirect: "error",
         signal: AbortSignal.timeout(Math.max(this.timeoutMillis, 120_000)),
-      });
+      };
+      response =
+        target === "origin"
+          ? await fetch(uploadUrl, init)
+          : await pinnedFetch(uploadUrl, init, target);
     } catch {
       throw new HueApiError();
     }

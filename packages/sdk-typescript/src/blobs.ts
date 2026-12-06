@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import type { ClientRequest, IncomingHttpHeaders, IncomingMessage } from "node:http";
+import type { LookupFunction } from "node:net";
 import { context, type HrTime } from "@opentelemetry/api";
 import { suppressTracing } from "@opentelemetry/core";
 import { suppressHttpCapture } from "./http-capture.js";
-import { isLoopbackHost } from "./config.js";
+import { linkTarget, pinnedLookup, resolveHost } from "./signed-url.js";
 import {
   digestPart,
   hashInlineFiles,
@@ -369,6 +370,8 @@ interface Grant {
   url: URL;
   headers: Record<string, string>;
   expiresAt: number;
+  /** The addresses the reservation reached Hue on: a PUT to Hue's own origin connects there. */
+  hue: LookupFunction;
 }
 
 type Reservation =
@@ -811,14 +814,20 @@ export class BlobUploader {
     const url = new URL("/api/v1/otlp/blobs", this.options.baseUrl);
     for (let attempt = 0; ; attempt++) {
       if (this.closed) return { fallback: "failed" };
-      const reply = await this.request(
-        "POST",
-        url,
-        this.jsonHeaders(),
-        body,
-        Math.min(upload.deadline, Date.now() + this.options.timeoutMillis),
-        MAX_JSON_RESPONSE_BYTES,
-      );
+      // A name that does not resolve is no answer, tried again as one.
+      const hue = await resolveHost(url.hostname).then(pinnedLookup, () => undefined);
+      const reply =
+        hue &&
+        (await this.request(
+          "POST",
+          url,
+          this.jsonHeaders(),
+          body,
+          Math.min(upload.deadline, Date.now() + this.options.timeoutMillis),
+          MAX_JSON_RESPONSE_BYTES,
+          undefined,
+          hue,
+        ));
       let retryAfter: number | undefined;
       if (reply) {
         const { status } = reply;
@@ -839,9 +848,9 @@ export class BlobUploader {
           return { fallback: "unsupported" };
         }
         // A reservation that cannot be used fails its value.
-        if (status === 200) return this.reservation(answer, size);
+        if (status === 200) return this.reservation(answer, size, hue);
         if (status === 409 && isObject(answer) && answer.status === "exists")
-          return this.reservation(answer, size);
+          return this.reservation(answer, size, hue);
         if (status === 413) return { fallback: "tooLarge" };
         // Refusals of the value or the key (400, 401, 403, Hue's own 404, a conflict) are final.
         if (status !== 408 && status !== 429 && status < 500) return { fallback: "failed" };
@@ -852,8 +861,9 @@ export class BlobUploader {
     }
   }
 
-  /** A 200 answer read: `exists`, or an upload whose URL and headers are usable as given. */
-  private reservation(answer: unknown, size: number): Reservation {
+  /** A 200 answer read: `exists`, or an upload whose URL and headers are usable as given. `hue`
+   * is where the reservation reached Hue. */
+  private reservation(answer: unknown, size: number, hue: LookupFunction): Reservation {
     if (!isObject(answer)) return { fallback: "failed" };
     const ref = isObject(answer.ref) ? answer.ref : {};
     const contentType = isBlobContentType(ref.content_type) ? ref.content_type : undefined;
@@ -872,12 +882,13 @@ export class BlobUploader {
     } catch {
       return { fallback: "failed" };
     }
-    // The bytes go only where TLS protects them, or to a loopback development store.
-    const secure =
-      url.protocol === "https:" ||
-      (url.protocol === "http:" &&
-        (isLoopbackHost(url.hostname) || this.options.allowInsecureHttp));
-    if (!secure || url.username || url.password) return { fallback: "failed" };
+    // Hue's own origin, or a store over HTTPS whose addresses the PUT checks (see linkTarget).
+    if (
+      (url.origin !== new URL(this.options.baseUrl).origin && url.protocol !== "https:") ||
+      url.username ||
+      url.password
+    )
+      return { fallback: "failed" };
     const headers: Record<string, string> = {};
     const entries = Object.entries(answer.headers);
     if (entries.length > 32) return { fallback: "failed" };
@@ -897,7 +908,7 @@ export class BlobUploader {
     return {
       exists: false,
       contentType,
-      grant: { url, headers, expiresAt: Number.isFinite(expiresAt) ? expiresAt : Infinity },
+      grant: { url, headers, expiresAt: Number.isFinite(expiresAt) ? expiresAt : Infinity, hue },
     };
   }
 
@@ -911,6 +922,10 @@ export class BlobUploader {
     size: number,
     deadline: number,
   ): Promise<"stored" | "expired" | "failed" | "changed" | { retryAfter: number | undefined }> {
+    const target = await linkTarget(grant.url, this.options.baseUrl).catch(() => null);
+    // A store's name that does not resolve is no answer, tried again as one.
+    if (target === null) return { retryAfter: undefined };
+    if (!target) return "failed";
     const reply = await this.request(
       "PUT",
       grant.url,
@@ -919,6 +934,7 @@ export class BlobUploader {
       deadline,
       MAX_ERROR_RESPONSE_BYTES,
       size,
+      target === "origin" ? grant.hue : target,
     );
     if (isByteSource(value) && value.changed) return "changed";
     if (!reply) return { retryAfter: undefined };
@@ -937,7 +953,7 @@ export class BlobUploader {
    * One HTTP request with a deadline and an idle timeout, never following a redirect, its
    * response body bounded. Undefined for a network error, a timeout or a closed uploader. A text
    * or byte body larger than one slice is written a slice at a time with backpressure; `length`
-   * is then its byte size.
+   * is then its byte size. With `lookup`, the connection goes only to the addresses it answers.
    */
   private async request(
     method: "POST" | "PUT",
@@ -947,6 +963,7 @@ export class BlobUploader {
     deadline: number,
     maxResponseBytes: number,
     length?: number,
+    lookup?: LookupFunction,
   ): Promise<Reply | undefined> {
     if (this.closed || deadline <= Date.now()) return undefined;
     let http: typeof import("node:http");
@@ -992,7 +1009,7 @@ export class BlobUploader {
               // Uploads are the SDK's own export traffic: an http instrumentation must not trace them.
               request = http.request(
                 url,
-                { method, headers: requestHeaders, agent: false },
+                { method, headers: requestHeaders, agent: false, ...(lookup ? { lookup } : {}) },
                 (response: IncomingMessage) => {
                   const chunks: Buffer[] = [];
                   let size = 0;

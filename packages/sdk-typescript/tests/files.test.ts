@@ -1639,7 +1639,7 @@ describe("signed artifact uploads", () => {
     });
     const client = createEvaluationClient({
       apiKey: key,
-      baseUrl: `http://127.0.0.1:${server.port}`,
+      baseUrl: `http://[::1]:${server.port}`,
     });
     try {
       await client.uploadArtifactBytes(
