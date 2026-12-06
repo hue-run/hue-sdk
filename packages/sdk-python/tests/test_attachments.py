@@ -678,9 +678,17 @@ def test_a_cut_off_upload_closes_its_file_without_a_collection(hue_store, tmp_pa
     # referenced (an exception's frames in a reference cycle hold it until a collection).
     held: list[Any] = []
 
-    def request(method: str, url: str, headers: Any, body: Any, deadline: float, limit: int):
+    def request(
+        method: str,
+        url: str,
+        headers: Any,
+        body: Any,
+        deadline: float,
+        limit: int,
+        address: str | None = None,
+    ):
         if method != "PUT":
-            return original(method, url, headers, body, deadline, limit)
+            return original(method, url, headers, body, deadline, limit, address)
         body.read(1024)
         held.append(body)
         return None
@@ -713,10 +721,18 @@ def test_a_success_answered_before_the_whole_body_was_sent_stores_nothing(hue_st
     uploader = BlobUploader(hue_store.url, {"Authorization": "Bearer synthetic"}, 10)
     calls: list[str] = []
 
-    def request(method: str, url: str, headers: Any, body: Any, deadline: float, limit: int):
+    def request(
+        method: str,
+        url: str,
+        headers: Any,
+        body: Any,
+        deadline: float,
+        limit: int,
+        address: str | None = None,
+    ):
         calls.append(method)
         if method != "PUT":
-            return original(method, url, headers, body, deadline, limit)
+            return original(method, url, headers, body, deadline, limit, address)
         # Answered 200 after reading one slice of the body.
         body.read(1024)
         reply = object.__new__(_Reply)

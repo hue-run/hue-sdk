@@ -11,6 +11,7 @@ from urllib.parse import quote, urlencode
 import requests
 
 from .._otel_compat import suppress_instrumentation
+from .._signed_url import link_target, pinned
 from ..transport import DEFAULT_BASE_URL, normalize_base_url, reject_positional_api_key
 from . import _invocations
 from ._json import MISSING, encode, json_value, uuid
@@ -1159,17 +1160,29 @@ class EvaluationClient:
         except ValueError:
             raise HueApiError(reason="malformed_response") from None
         try:
-            with requests.put(
-                url,
-                data=data,
-                headers=headers,
-                auth=_no_auth,
-                timeout=max(self._timeout, 120),
-                allow_redirects=False,
-                stream=True,
-            ) as response:
-                if not 200 <= response.status_code < 300:
-                    raise HueApiError(response.status_code, _retry_after_seconds(response))
+            target = link_target(url, self.base_url)
+        except OSError:
+            raise HueApiError() from None
+        if target is None:
+            raise HueApiError(reason="malformed_response")
+        try:
+            with requests.Session() as session:
+                # shortcut: connects to the first checked address only (as media downloads do).
+                sent, host, proxies = (
+                    pinned(session, url, target[0]) if isinstance(target, list) else (url, {}, None)
+                )
+                with session.put(
+                    sent,
+                    data=data,
+                    headers={**headers, **host},
+                    proxies=proxies,
+                    auth=_no_auth,
+                    timeout=max(self._timeout, 120),
+                    allow_redirects=False,
+                    stream=True,
+                ) as response:
+                    if not 200 <= response.status_code < 300:
+                        raise HueApiError(response.status_code, _retry_after_seconds(response))
         except requests.RequestException:
             raise HueApiError() from None
 
