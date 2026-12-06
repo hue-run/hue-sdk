@@ -1489,7 +1489,13 @@ void [transition, event, options, backend];
     if (patch === 139)
       await runAsync(
         "bun",
-        ["--no-env-file", "test", "tests/cli-eval.test.ts", "-t", "CI invocation CLI"],
+        [
+          "--no-env-file",
+          "test",
+          "tests/cli-eval.test.ts",
+          "-t",
+          "CI invocation CLI|selected executions",
+        ],
         consumer,
       );
     await waitForChecks(

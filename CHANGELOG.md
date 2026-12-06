@@ -8,6 +8,12 @@ refuses to publish a version without a matching entry below.
 
 ## @hue-run/sdk (TypeScript)
 
+### Unreleased
+
+#### Fixed
+
+- `hue eval --check` fails when the selected cases and repetitions would start more than 5,000 executions.
+
 ### [0.32.0] - 2026-12-04
 
 #### Breaking

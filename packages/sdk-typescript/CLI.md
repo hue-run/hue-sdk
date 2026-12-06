@@ -1257,8 +1257,8 @@ command's parsed stdout, or `{"replies": [...]}` for a conversation case; `null`
 former; a case failed for its telemetry has `state: "error"`,
 `passed: false` and
 `telemetry: { code: "telemetry_not_accepted", issues: [{ signal, kind, status?, count }] }`. `--wait <seconds>` (default 300) bounds the verdict wait because
-Hue-owned `world_outcome` checks are graded after the world seals. An experiment always covers
-every case of the saved version; there is no case subset.
+Hue-owned `world_outcome` checks are graded after the world seals. Unless you select cases with
+`--only`, a run covers every case in the saved version.
 
 `hue eval` runs up to 20 cases at a time by default in one-shot and worker modes.
 `--concurrency 1` runs cases serially. Any positive safe integer takes precedence.
@@ -1300,7 +1300,9 @@ per repetition with its `repetition`, `executionId` and `reply`. `totals` has `c
 `passedEveryRepetition`, `executions`, `passes`, `scored` and `passRate`; the document also has
 `repetitions` and `minPassRate`. `--baseline` compares each case's passes out of its repetitions,
 for example `refund: 3/5 -> 5/5 (improved)`; a run without repetitions counts as 1/1 or 0/1.
-`--check` prints how many executions the run would start.
+With `--repeat` above 1, `--check` prints the execution count for the selected cases. If that
+count exceeds 5,000, it exits 1 without starting a run and reports `check.ok: false` in JSON.
+Lower `--repeat` or select fewer cases with `--only`.
 
 `--repeat` is part of the run's checkpoint identity, so an interrupted run resumes only with the
 same value; `--min-pass-rate` is not. `--worker` refuses `--repeat`, since Hue sets a launched

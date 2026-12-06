@@ -2695,6 +2695,8 @@ async function runOnce(
   }
 }
 
+const MAX_RUN_EXECUTIONS = 5_000;
+
 /**
  * `--check`: everything a one-shot run resolves before it creates anything (the key's project,
  * the selection, the case kind and the agent), printed with the command that would start it.
@@ -2723,8 +2725,14 @@ async function checkRun(
       return 1;
     }
   }
-  const { kind, cases, worldCases, refusal } = selection;
+  const { kind, cases, worldCases } = selection;
   const { repeat } = repeatOptions(values);
+  const executions = cases * repeat;
+  const refusal =
+    selection.refusal ??
+    (executions > MAX_RUN_EXECUTIONS
+      ? `The selected cases would start ${executions} executions, above the limit of ${MAX_RUN_EXECUTIONS}. Lower --repeat or select fewer cases with --only.`
+      : undefined);
   const unsaved = !pins.saved && !values["save-version"];
   // What each kind of run gives its cases: a direct run gives no case a world, a simulation
   // run gives every case one (and is refused over cases that pin none), a mixed run gives one
@@ -2747,7 +2755,7 @@ async function checkRun(
     mode: kind,
     worldCases: kind === "direct" ? 0 : worldCases,
     directCases: kind === "direct" ? cases : cases - worldCases,
-    ...(repeat > 1 ? { repetitions: repeat, executions: cases * repeat } : {}),
+    ...(repeat > 1 ? { repetitions: repeat, executions } : {}),
     agent: { key: agent.key, revision: agent.revision, concurrency: values.concurrency ?? "20" },
   };
   if (values.json) process.stdout.write(`${JSON.stringify({ check })}\n`);
@@ -2767,7 +2775,7 @@ async function checkRun(
     );
     if (repeat > 1)
       output.log(
-        `Repetitions: ${repeat}; ${cases} ${cases === 1 ? "case" : "cases"} × ${repeat} = ${cases * repeat} executions${worldCases && kind !== "direct" ? ", each world case in a fresh world every time" : ""}`,
+        `Repetitions: ${repeat}; ${cases} ${cases === 1 ? "case" : "cases"} × ${repeat} = ${executions} executions${worldCases && kind !== "direct" ? ", each world case in a fresh world every time" : ""}`,
       );
     output.log(`Agent: ${agent.key} @ ${agent.revision}`);
   }
