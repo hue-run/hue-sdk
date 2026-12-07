@@ -8,6 +8,13 @@ refuses to publish a version without a matching entry below.
 
 ## @hue-run/sdk (TypeScript)
 
+### Unreleased
+
+#### Fixed
+
+- `hue eval --baseline` rejects missing or unreadable baselines before the agent starts, including
+  with `--check`. If the comparison fails after the run, the CLI still prints the new run's results.
+
 ### [0.32.0] - 2026-12-04
 
 #### Breaking

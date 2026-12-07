@@ -407,6 +407,7 @@ function documentStandIn(
     { id: string; subjectId: string; hasOutput: boolean; traceSnapshotId: string | null }[]
   >();
   const results = new Map<string, StoredResult[]>();
+  const unreadableItems = new Set<string>();
   const polls = new Map<string, number>();
   const reservations = new Map<string, string>();
   let failCompletions = options.failCompletions ?? 0;
@@ -590,6 +591,8 @@ function documentStandIn(
           return experimentMatch[2] === frozenCase.id
             ? Response.json(frozenCase)
             : new Response(null, { status: 404 });
+        if (path.endsWith("/items") && unreadableItems.has(experiment.id))
+          return new Response(null, { status: 403 });
         if (path.endsWith("/items"))
           return Response.json({
             items: frozenCases.map((frozenCase) => ({
@@ -1015,6 +1018,7 @@ function documentStandIn(
     scorerVersions,
     artifacts,
     worlds,
+    unreadableItems,
     disableJudgeBudget: () => {
       judgeBudgetEnabled = false;
     },
@@ -2126,6 +2130,110 @@ describe("hue eval command workers", () => {
       }
     },
     SPAWN_TIMEOUT,
+  );
+});
+
+describe("hue eval --baseline", () => {
+  const args = ["--set", "gia-d1-citation", "--scorer", "gia-d1-citation", "--json"];
+
+  test.each(["check", "run"])("rejects a missing baseline before %s", async (mode) => {
+    const standIn = documentStandIn();
+    const cwd = await mkdtemp(join(tmpdir(), "hue-eval-baseline-"));
+    const baselineId = randomUUID();
+    const marker = join(cwd, "agent-started");
+    try {
+      const result = await hue(
+        [
+          ...args,
+          "--command",
+          `touch "${marker}"`,
+          "--baseline",
+          baselineId,
+          ...(mode === "check" ? ["--check"] : []),
+        ],
+        { cwd, installed: true, env: { HUE_BASE_URL: standIn.baseUrl } },
+      );
+      expect({
+        ...result,
+        readBaseline: standIn.calls.requests.includes(`GET /experiments/${baselineId}`),
+        createdRuns: standIn.calls.experiments.length,
+        starts: standIn.calls.starts,
+        agentStarted: existsSync(marker),
+      }).toMatchObject({
+        status: 1,
+        stdout: "",
+        stderr: expect.stringContaining(`--baseline ${baselineId}`),
+        readBaseline: true,
+        createdRuns: 0,
+        starts: 0,
+        agentStarted: false,
+      });
+    } finally {
+      standIn.stop();
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test.each(["unreadable", "valid", "unavailable"])(
+    "handles a baseline that is %s",
+    async (state) => {
+      let hideOnFinish: string | undefined;
+      const standIn = documentStandIn({
+        async beforeFinish() {
+          if (hideOnFinish) standIn.unreadableItems.add(hideOnFinish);
+        },
+      });
+      const cwd = await mkdtemp(join(tmpdir(), "hue-eval-baseline-"));
+      try {
+        await writeFile(join(cwd, "agent.mjs"), agentSource);
+        const common = [...args, "--command", `${process.execPath} ${join(cwd, "agent.mjs")}`];
+        const options = { cwd, installed: true, env: { HUE_BASE_URL: standIn.baseUrl } };
+        const first = await hue(common, options);
+        expect(first.status).toBe(0);
+        const { experimentId: baselineId } = JSON.parse(first.stdout) as { experimentId: string };
+        const comparison = [...common, "--baseline", baselineId];
+
+        if (state === "unreadable") standIn.unreadableItems.add(baselineId);
+        if (state === "unavailable") hideOnFinish = baselineId;
+        const result = await hue(comparison, options);
+        if (state === "unreadable") {
+          expect(result.status).toBe(1);
+          expect(result.stdout).toBe("");
+          expect(result.stderr).toContain(`--baseline ${baselineId}`);
+          expect(standIn.calls.starts).toBe(1);
+          expect(standIn.calls.experiments).toHaveLength(1);
+          return;
+        }
+        expect(result.status).toBe(state === "valid" ? 0 : 1);
+        const report = JSON.parse(result.stdout) as Record<string, unknown>;
+        expect(report).toMatchObject({
+          experimentId: expect.any(String),
+          runUrl: expect.stringContaining("/runs/"),
+          complete: true,
+          totals: { cases: 1, passed: 1 },
+        });
+        expect(report.experimentId).not.toBe(baselineId);
+        if (state === "valid") {
+          expect(report.baseline).toMatchObject({
+            experimentId: baselineId,
+            improvements: 0,
+            regressions: 0,
+            unchanged: 1,
+          });
+        } else {
+          expect(result.stderr).toContain(
+            `Baseline comparison unavailable for --baseline ${baselineId}`,
+          );
+          expect(report).not.toHaveProperty("baseline");
+        }
+        expect(standIn.calls.completions).toHaveLength(2);
+        expect(standIn.calls.completions.at(-1)?.state).toBe("succeeded");
+      } finally {
+        standIn.stop();
+        await rm(cwd, { recursive: true, force: true });
+      }
+    },
+    30_000,
   );
 });
 

@@ -1245,7 +1245,10 @@ other evaluator's result, an error, or a metric that carries `passed` is never a
 its evidence says. A metric name that
 several evaluators report, such as two judges' `verdict`, gets a column per evaluator, labelled
 with the version's first eight characters. `--baseline <run id|url>` adds improvement,
-regression and unchanged counts with per-case deltas. `--json` prints one JSON document
+regression and unchanged counts with per-case deltas. The baseline must be readable before the
+agent starts, including with `--check`. If the comparison becomes unavailable after the run,
+Hue still stores the new results and the CLI prints them without a comparison. The CLI reports
+the failure on stderr and exits with code 1. `--json` prints one JSON document
 (`experimentId`, `runId`, `runUrl`, `complete`, `cases`, `totals`, optional `baseline`) on stdout;
 `experimentId` is the run id that the MCP `get_run` and `list_run_items` tools take, `runId`
 the scoring run that produced the verdicts, and
