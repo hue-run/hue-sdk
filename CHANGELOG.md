@@ -8,6 +8,13 @@ refuses to publish a version without a matching entry below.
 
 ## @hue-run/sdk (TypeScript)
 
+### Unreleased
+
+#### Fixed
+
+- `waitForResults` and `hue eval` can report verdicts when multiple evaluators produce more than
+  5,000 results for a run within the execution limit.
+
 ### [0.32.0] - 2026-12-04
 
 #### Breaking

@@ -1222,6 +1222,7 @@ const installedPackageTests = [
   "live-spans.test.ts",
   "lifetime.test.ts",
   "evals.test.ts",
+  "verdicts.test.ts",
   "eval-invocations.test.ts",
   "cli-eval.test.ts",
   "scorer-publication.test.ts",
