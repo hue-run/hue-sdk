@@ -58,6 +58,7 @@ from ._limits import TRUNCATED_KEY as TRUNCATED_KEY
 from ._limits import AdvertisedLimits, fits_without_compression, gzip_size
 from ._otel_compat import encode_logs, export_context
 from ._records import replace_log, replace_span, shed_content, sheddable_content
+from ._session import HueSession
 from ._version import __version__
 
 # In-progress span placeholders, which are small, stay 1 KiB short of the default wire limit.
@@ -177,7 +178,7 @@ class ExportStatus:
         )
 
 
-class SafeSession(requests.Session):
+class SafeSession(HueSession):
     """Disable redirects and reject partial/malformed OTLP acknowledgements.
 
     The OTLP HTTP exporters in the supported OpenTelemetry range do not inspect

@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import hashlib
 import io
-import ipaddress
 import json
 import os
 import random
@@ -72,6 +71,7 @@ from ._large_media import (
 from ._limits import TRUNCATED_KEY, cut_utf8, over_utf8
 from ._otel_compat import export_context
 from ._records import truncated_marker, with_truncated_keys
+from ._session import HueSession, loopback
 from ._tool_definitions import scrub_tool_credentials
 
 # The span attribute listing the values the SDK uploaded apart from the span: one compact JSON
@@ -321,13 +321,6 @@ def _blob_entry(
     if name is not None:
         entry["name"] = name
     return json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
-
-
-def _loopback(hostname: str) -> bool:
-    try:
-        return ipaddress.ip_address(hostname).is_loopback
-    except ValueError:
-        return hostname.lower() == "localhost"
 
 
 class HeldValues:
@@ -749,11 +742,6 @@ def _invalid(trace_id: str, key: str, content_type: str, size: int) -> str | Non
 def _retried(status: int) -> bool:
     """Whether an upload request answered ``status`` is tried again."""
     return status in (408, 429) or status >= 500
-
-
-def _no_auth(request: Any) -> Any:
-    """Leaves a request as it is: no .netrc credentials are added to it."""
-    return request
 
 
 class _Reply:
@@ -1208,16 +1196,12 @@ class BlobUploader:
         try:
             # Uploads are the SDK's own export traffic: an instrumentation must not trace them.
             token = attach(export_context())
-            with requests.Session() as session:
-                # The environment's proxy and CA settings apply, as to the OTLP requests; an
-                # explicit no-op auth keeps .netrc credentials off every request, the store's
-                # included, whose signature is in its URL.
+            with HueSession() as session:
                 response = session.request(
                     method,
                     url,
                     headers=dict(headers),
                     data=body,
-                    auth=_no_auth,
                     timeout=(min(remaining, self._timeout), min(remaining, self._timeout)),
                     allow_redirects=False,
                     stream=True,
@@ -1358,7 +1342,7 @@ class BlobUploader:
         except ValueError:
             return {"fallback": "failed"}
         # The bytes go only where TLS protects them, or to a loopback development store.
-        secure = parsed.scheme == "https" or (parsed.scheme == "http" and _loopback(hostname))
+        secure = parsed.scheme == "https" or (parsed.scheme == "http" and loopback(hostname))
         if not secure or parsed.username is not None or parsed.password is not None:
             return {"fallback": "failed"}
         signed: dict[str, str] = {}
