@@ -2404,20 +2404,26 @@ async function readAndReportVerdicts(
     | { experimentId: string; comparison: VerdictComparison | RateComparison }
     | undefined;
   if (baselineId) {
-    const previous = await collectExperimentVerdicts(client, {
-      experimentId: baselineId,
-      timeoutMillis: 0,
-    });
-    baseline = {
-      experimentId: baselineId,
-      comparison:
-        verdicts.repetitions || previous.repetitions
-          ? compareRates(
-              repeatedCases(verdicts.summary.cases, minPassRate),
-              repeatedCases(previous.summary.cases, minPassRate),
-            )
-          : compareVerdicts(verdicts.summary, previous.summary),
-    };
+    try {
+      const previous = await collectExperimentVerdicts(client, {
+        experimentId: baselineId,
+        timeoutMillis: 0,
+        signal,
+      });
+      baseline = {
+        experimentId: baselineId,
+        comparison:
+          verdicts.repetitions || previous.repetitions
+            ? compareRates(
+                repeatedCases(verdicts.summary.cases, minPassRate),
+                repeatedCases(previous.summary.cases, minPassRate),
+              )
+            : compareVerdicts(verdicts.summary, previous.summary),
+      };
+    } catch {
+      signal.throwIfAborted();
+      output.error(`Baseline comparison unavailable for --baseline ${baselineId}.`);
+    }
   }
   if (values.json && repeated) {
     const replies = await caseReplies(
@@ -2450,6 +2456,7 @@ async function readAndReportVerdicts(
     output.log(`Scoring run id: ${verdicts.runId}`);
   }
   const totals = verdicts.summary.totals;
+  if (baselineId && !baseline) return 1;
   if (run.telemetryNotAccepted?.length) return 1;
   if (repeated)
     return verdicts.results.complete && repeated.length && repeated.every((item) => item.passed)
@@ -2481,6 +2488,7 @@ interface Agents {
 
 async function runOnce(
   values: ReturnType<typeof parse>["values"],
+  baselineId: string | undefined,
   connection: Connection,
   agents: Agents,
   agent: { key: string; revision: string },
@@ -2491,7 +2499,6 @@ async function runOnce(
 ): Promise<number> {
   const client = new EvaluationClient(connection);
   const concurrency = integer("concurrency", values.concurrency, 20, 1, Number.MAX_SAFE_INTEGER);
-  const baselineId = parseBaseline(values.baseline);
   const mode = parseMode(values.mode);
   integer("wait", values.wait, 300, 0, 86_400);
   const { repeat } = repeatOptions(values);
@@ -3415,6 +3422,20 @@ export async function runEvalCommand(argv: string[]): Promise<number> {
     // An adapter file receives each case's inputs unchanged and drives a conversation itself.
     if (adapterFile && values.turns !== undefined)
       throw new UsageError("--turns applies to --command; an adapter file drives its own turns");
+    const baselineId = values.worker ? undefined : parseBaseline(values.baseline);
+    if (baselineId) {
+      try {
+        await collectExperimentVerdicts(
+          new EvaluationClient({ ...connection, signal: controller.signal }),
+          {
+            experimentId: baselineId,
+            timeoutMillis: 0,
+          },
+        );
+      } catch (error) {
+        throw new Error(`Cannot read --baseline ${baselineId}`, { cause: error });
+      }
+    }
     const loaded = adapterFile ? await loadAdapter(adapterFile) : undefined;
     // One adapter module serves both case kinds; the direct context announces itself with `mode`.
     // Outputs are stored by default, so every answer and error message is cleared of the
@@ -3449,7 +3470,17 @@ export async function runEvalCommand(argv: string[]): Promise<number> {
       return await runWorker(values, connection, agents, agent, hue, output, controller.signal);
     closer = new RunCloser(connection, onInterrupt);
     if (controller.signal.aborted) closer.interrupt();
-    return await runOnce(values, connection, agents, agent, hue, output, controller.signal, closer);
+    return await runOnce(
+      values,
+      baselineId,
+      connection,
+      agents,
+      agent,
+      hue,
+      output,
+      controller.signal,
+      closer,
+    );
   } catch (error) {
     if (controller.signal.aborted || error instanceof TargetCancelledError) {
       const closed = await closer?.closing;
