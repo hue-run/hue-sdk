@@ -14,6 +14,9 @@ refuses to publish a version without a matching entry below.
 
 - `waitForResults` and `hue eval` can report verdicts when multiple evaluators produce more than
   5,000 results for a run within the execution limit.
+- `hue traces import upload` refuses a bundle file that is a symbolic link, FIFO or device, or
+  over its bound (`manifest.json` 32 MiB, a batch or value its declared bytes, `progress.json`
+  128 MiB), before reading it, instead of reading it whole first.
 
 ### [0.32.0] - 2026-12-04
 
