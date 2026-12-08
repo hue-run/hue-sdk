@@ -14,6 +14,9 @@ refuses to publish a version without a matching entry below.
 
 - `waitForResults` and `hue eval` can report verdicts when multiple evaluators produce more than
   5,000 results for a run within the execution limit.
+- `hue traces import upload` decodes a batch for its receipt only up to the 3 MiB a prepared
+  batch holds, and checks a resumed batch's digest and length before reading it; the bytes it
+  sends are the bytes it reads span ids from.
 
 ### [0.32.0] - 2026-12-04
 
