@@ -1,3 +1,4 @@
+import { constants } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
 import { crc32, inflateRawSync } from "node:zlib";
 
@@ -104,7 +105,8 @@ export class ZipArchive {
   ) {}
 
   static async open(path: string): Promise<ZipArchive> {
-    const handle = await open(path, "r");
+    // A fifo or device never blocks the open; the listing refuses it.
+    const handle = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
     try {
       const members = await ZipArchive.list(handle);
       return new ZipArchive(handle, members);
@@ -115,7 +117,9 @@ export class ZipArchive {
   }
 
   private static async list(handle: FileHandle): Promise<ZipMember[]> {
-    const size = (await handle.stat()).size;
+    const info = await handle.stat();
+    if (!info.isFile()) throw new ZipError("The archive is not a regular file");
+    const size = info.size;
     if (size < END_RECORD_BYTES) throw new ZipError("The archive has no end record");
     const tailLength = Math.min(size, END_RECORD_BYTES + MAX_COMMENT_BYTES);
     const tail = await readAt(handle, size - tailLength, tailLength);

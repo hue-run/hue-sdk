@@ -979,7 +979,10 @@ Hue already holds is not sent twice (a batch sent again after a lost acknowledge
 duplicates). Connection failures, timeouts, `408`, `429` and `5xx` answers are retried after 1, 2,
 4, 8, 16 and 30 seconds, waiting for `Retry-After`; after eight retries the command stops and the
 next run resumes. Ctrl+C or `SIGTERM` finishes the requests in flight, saves progress and exits
-`130`; a second signal stops at once.
+`130`; a second signal stops at once. Each file of the bundle must be a regular file within its
+bound (`manifest.json` 32 MiB, a batch or value the bytes the manifest declares for it,
+`progress.json` 128 MiB): a symbolic link, FIFO or device, or a file over its bound, is refused
+before it is read.
 
 **What Hue refuses.** Every refusal carries a fixed code, which the report names in `error.code`.
 An expired or replaced authorization (`401`), a lapsed connection (`403` `authority_lapsed`) and an
