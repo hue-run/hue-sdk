@@ -4,6 +4,7 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import { sdkVersion } from "../version.js";
 import {
   manifestTotals,
+  MAX_BATCH_DECODED_BYTES,
   sha256Hex,
   validateManifest,
   type TraceImportManifest,
@@ -653,17 +654,23 @@ export async function uploadTraceBundle(
     throw new UploadStop(`The upload URL of value ${blob.sha256} expired twice`, "upload_failed");
   };
 
-  const sendBatch = async (
-    traceId: string,
-    batch: { sha256: string; bytes: number },
-    state: TraceProgress,
-  ) => {
+  /** A batch's bytes, read once and held to the manifest's digest and length. */
+  const readBatch = async (traceId: string, batch: { sha256: string; bytes: number }) => {
     const body = await readFile(join(options.directory, `${traceId}.${batch.sha256}.json.gz`));
-    if (sha256Hex(body) !== batch.sha256 || body.byteLength !== batch.bytes)
+    if (body.byteLength !== batch.bytes || sha256Hex(body) !== batch.sha256)
       throw new UploadStop(
         `Batch ${batch.sha256} of trace ${traceId} was altered after preparation`,
         "bundle_invalid",
       );
+    return body;
+  };
+
+  const sendBatch = async (
+    traceId: string,
+    batch: { sha256: string; bytes: number },
+    body: Buffer,
+    state: TraceProgress,
+  ) => {
     const reply = await request("POST", `${base}/batches`, {
       headers: {
         "content-type": "application/json",
@@ -703,9 +710,17 @@ export async function uploadTraceBundle(
   };
 
   /** The span ids a batch holds, read back from its body. */
-  const spanIdsOf = async (traceId: string, sha256: string): Promise<string[]> => {
-    const body = await readFile(join(options.directory, `${traceId}.${sha256}.json.gz`));
-    const decoded = JSON.parse(gunzipSync(body).toString("utf8")) as {
+  const spanIdsOf = (traceId: string, sha256: string, body: Buffer): string[] => {
+    let inflated: Buffer;
+    try {
+      inflated = gunzipSync(body, { maxOutputLength: MAX_BATCH_DECODED_BYTES });
+    } catch {
+      throw new UploadStop(
+        `Batch ${sha256} of trace ${traceId} does not decode within ${MAX_BATCH_DECODED_BYTES} bytes`,
+        "bundle_invalid",
+      );
+    }
+    const decoded = JSON.parse(inflated.toString("utf8")) as {
       resourceSpans?: { scopeSpans?: { spans?: { spanId?: unknown }[] }[] }[];
     };
     const ids: string[] = [];
@@ -784,13 +799,14 @@ export async function uploadTraceBundle(
     const spanIds: string[] = [];
     for (const batch of trace.batches) {
       if (refusedBefore(batch.sha256)) return conflict();
+      const body = await readBatch(trace.trace_id, batch);
       if (!state.batches.includes(batch.sha256)) {
-        const landed = await sendBatch(trace.trace_id, batch, state);
+        const landed = await sendBatch(trace.trace_id, batch, body, state);
         if (landed) state.batches.push(batch.sha256);
         await checkpoint.changed();
         if (!landed) return conflict();
       }
-      spanIds.push(...(await spanIdsOf(trace.trace_id, batch.sha256)));
+      spanIds.push(...spanIdsOf(trace.trace_id, batch.sha256, body));
     }
     const missing = await confirmReceipt(trace.trace_id, spanIds);
     if (missing) {
