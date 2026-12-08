@@ -1,15 +1,23 @@
-import { readFile, rename, stat, writeFile } from "node:fs/promises";
+import { lstat, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { sdkVersion } from "../version.js";
 import {
   manifestTotals,
+  MAX_BATCH_DECODED_BYTES,
   sha256Hex,
+  traceImportLimits,
   validateManifest,
   type TraceImportManifest,
   type TraceImportTotals,
 } from "./traces-import-convert.js";
-import { MANIFEST_FILE, manifestTooLarge, PROGRESS_FILE } from "./traces-import-prepare.js";
+import {
+  FileRefused,
+  MANIFEST_FILE,
+  manifestTooLarge,
+  PROGRESS_FILE,
+  readRegularFile,
+} from "./traces-import-prepare.js";
 
 /**
  * `hue traces import upload`: delivers a prepared bundle to Hue's import routes with the
@@ -37,6 +45,10 @@ const IMPORT_TOKEN = /^hue_it_[A-Za-z0-9_-]{43}$/;
 const IMPORT_PATH =
   /^\/api\/v1\/trace-imports\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 const DEFAULT_CHECKPOINT_INTERVAL_MS = 250;
+/** `progress.json` holds a subset of the manifest's digests and Hue's conflict messages. */
+// shortcut: a file whose conflict messages pass three manifests' worth is refused (removing it
+// resumes safely); raise the bound if Hue's conflict messages grow long.
+const MAX_PROGRESS_BYTES = 4 * traceImportLimits.manifestBytes;
 
 export interface UploadIo {
   /** The HTTP seam; `globalThis.fetch` by default. */
@@ -307,7 +319,17 @@ export async function uploadTraceBundle(
   const importUrl = parseImportUrl(options.importUrl);
   const base = importUrl.href;
   const importId = IMPORT_PATH.exec(importUrl.pathname)![1]!;
-  const manifestBytes = await readFile(join(options.directory, MANIFEST_FILE)).catch(() => {
+  const manifestBytes = await readRegularFile(
+    join(options.directory, MANIFEST_FILE),
+    traceImportLimits.manifestBytes,
+    true,
+  ).catch((error: unknown) => {
+    if (error instanceof FileRefused)
+      throw new UploadStop(
+        (error.size === undefined ? undefined : manifestTooLarge(error.size)) ??
+          `${MANIFEST_FILE} ${error.message}`,
+        "bundle_invalid",
+      );
     throw new UploadStop(
       `${options.directory} holds no ${MANIFEST_FILE}; run hue traces import prepare first`,
       "bundle_invalid",
@@ -327,28 +349,46 @@ export async function uploadTraceBundle(
   const manifestDigest = sha256Hex(manifestBytes);
   const totals = manifestTotals(manifest);
   // Every declared file must be present before the first request: a bundle missing a batch
-  // would otherwise be registered and never complete.
+  // would otherwise be registered and never complete. Each read checks its file again.
+  const present = (name: string, what: string) =>
+    lstat(join(options.directory, name)).then(
+      (info) => {
+        if (!info.isFile())
+          throw new UploadStop(`The bundle's ${what} is not a regular file`, "bundle_invalid");
+      },
+      () => {
+        throw new UploadStop(`The bundle lacks ${what}`, "bundle_invalid");
+      },
+    );
   for (const trace of manifest.traces) {
     for (const batch of trace.batches)
-      await stat(join(options.directory, `${trace.trace_id}.${batch.sha256}.json.gz`)).catch(() => {
-        throw new UploadStop(
-          `The bundle lacks batch ${batch.sha256} of trace ${trace.trace_id}`,
-          "bundle_invalid",
-        );
-      });
+      await present(
+        `${trace.trace_id}.${batch.sha256}.json.gz`,
+        `batch ${batch.sha256} of trace ${trace.trace_id}`,
+      );
     for (const blob of trace.blobs)
-      await stat(join(options.directory, `${blob.sha256}.blob`)).catch(() => {
-        throw new UploadStop(
-          `The bundle lacks value ${blob.sha256} of trace ${trace.trace_id}`,
-          "bundle_invalid",
-        );
-      });
+      await present(`${blob.sha256}.blob`, `value ${blob.sha256} of trace ${trace.trace_id}`);
   }
+  /** A batch or value, held to the size the manifest declares for it. */
+  const readMember = (name: string, bytes: number, what: string) =>
+    readRegularFile(join(options.directory, name), bytes, true).catch((error: unknown) => {
+      throw new UploadStop(
+        `${what} ${error instanceof FileRefused ? error.message : "could not be read"}`,
+        "bundle_invalid",
+      );
+    });
   const progressPath = join(options.directory, PROGRESS_FILE);
   let saved: ProgressFile | undefined;
   try {
-    saved = JSON.parse(await readFile(progressPath, "utf8")) as ProgressFile;
+    saved = JSON.parse(
+      (await readRegularFile(progressPath, MAX_PROGRESS_BYTES, true)).toString("utf8"),
+    ) as ProgressFile;
   } catch (error) {
+    if (error instanceof FileRefused)
+      throw new UploadStop(
+        `${PROGRESS_FILE} ${error.message}; remove it to start over`,
+        "progress_invalid",
+      );
     if ((error as NodeJS.ErrnoException).code !== "ENOENT")
       throw new UploadStop(
         `${PROGRESS_FILE} could not be read; remove it to start over`,
@@ -542,7 +582,11 @@ export async function uploadTraceBundle(
     blob: TraceImportManifest["traces"][number]["blobs"][number],
     state: TraceProgress,
   ) => {
-    const bytes = await readFile(join(options.directory, `${blob.sha256}.blob`));
+    const bytes = await readMember(
+      `${blob.sha256}.blob`,
+      blob.byte_size,
+      `Value ${blob.sha256} of trace ${traceId}`,
+    );
     if (sha256Hex(bytes) !== blob.sha256 || bytes.byteLength !== blob.byte_size)
       throw new UploadStop(
         `Value ${blob.sha256} of trace ${traceId} was altered after preparation`,
@@ -658,7 +702,11 @@ export async function uploadTraceBundle(
     batch: { sha256: string; bytes: number },
     state: TraceProgress,
   ) => {
-    const body = await readFile(join(options.directory, `${traceId}.${batch.sha256}.json.gz`));
+    const body = await readMember(
+      `${traceId}.${batch.sha256}.json.gz`,
+      batch.bytes,
+      `Batch ${batch.sha256} of trace ${traceId}`,
+    );
     if (sha256Hex(body) !== batch.sha256 || body.byteLength !== batch.bytes)
       throw new UploadStop(
         `Batch ${batch.sha256} of trace ${traceId} was altered after preparation`,
@@ -703,11 +751,23 @@ export async function uploadTraceBundle(
   };
 
   /** The span ids a batch holds, read back from its body. */
-  const spanIdsOf = async (traceId: string, sha256: string): Promise<string[]> => {
-    const body = await readFile(join(options.directory, `${traceId}.${sha256}.json.gz`));
-    const decoded = JSON.parse(gunzipSync(body).toString("utf8")) as {
-      resourceSpans?: { scopeSpans?: { spans?: { spanId?: unknown }[] }[] }[];
-    };
+  const spanIdsOf = async (
+    traceId: string,
+    batch: { sha256: string; bytes: number },
+  ): Promise<string[]> => {
+    const what = `Batch ${batch.sha256} of trace ${traceId}`;
+    const body = await readMember(`${traceId}.${batch.sha256}.json.gz`, batch.bytes, what);
+    let decoded: { resourceSpans?: { scopeSpans?: { spans?: { spanId?: unknown }[] }[] }[] };
+    try {
+      decoded = JSON.parse(
+        gunzipSync(body, { maxOutputLength: MAX_BATCH_DECODED_BYTES }).toString("utf8"),
+      ) as typeof decoded;
+    } catch {
+      throw new UploadStop(
+        `${what} does not decode to OTLP/JSON of at most ${MAX_BATCH_DECODED_BYTES} bytes`,
+        "bundle_invalid",
+      );
+    }
     const ids: string[] = [];
     for (const group of decoded.resourceSpans ?? [])
       for (const scope of group.scopeSpans ?? [])
@@ -790,7 +850,7 @@ export async function uploadTraceBundle(
         await checkpoint.changed();
         if (!landed) return conflict();
       }
-      spanIds.push(...(await spanIdsOf(trace.trace_id, batch.sha256)));
+      spanIds.push(...(await spanIdsOf(trace.trace_id, batch)));
     }
     const missing = await confirmReceipt(trace.trace_id, spanIds);
     if (missing) {

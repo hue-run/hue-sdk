@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import type { Dirent } from "node:fs";
-import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { constants, type Dirent } from "node:fs";
+import { mkdir, open, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, join, relative, resolve, sep } from "node:path";
 import { gzipSync } from "node:zlib";
 import { sdkVersion } from "../version.js";
@@ -93,8 +93,56 @@ interface SourceFile {
 
 const posixPath = (path: string) => path.split(sep).join("/");
 
+/** Why {@link readRegularFile} refused a file before reading it whole. */
+export class FileRefused extends Error {
+  constructor(
+    message: string,
+    /** The file's size, when that is why it was refused. */
+    readonly size?: number,
+  ) {
+    super(message);
+  }
+}
+
+/** The bytes of a regular file of at most `maxBytes`, read through the descriptor its type and
+ * size were checked on: a fifo or device never blocks the open and is refused, a final symbolic
+ * link is refused when `noFollow`, and a file that changes size after the check is refused
+ * rather than read on. Other errors (ENOENT among them) pass through. */
+export async function readRegularFile(
+  path: string,
+  maxBytes: number,
+  noFollow = false,
+): Promise<Buffer> {
+  // O_NOFOLLOW and O_NONBLOCK are absent on Windows; the type and size checks still hold there.
+  const flags =
+    constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (noFollow ? (constants.O_NOFOLLOW ?? 0) : 0);
+  const handle = await open(path, flags).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code === "ELOOP")
+      throw new FileRefused("is a symbolic link");
+    throw error;
+  });
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) throw new FileRefused("is not a regular file");
+    if (info.size > maxBytes)
+      throw new FileRefused(`is over the ${maxBytes}-byte limit`, info.size);
+    // One byte of room tells a file that grew since the stat from one that did not.
+    const buffer = Buffer.allocUnsafe(info.size + 1);
+    let length = 0;
+    while (length < buffer.byteLength) {
+      const { bytesRead } = await handle.read(buffer, length, buffer.byteLength - length, length);
+      if (bytesRead === 0) break;
+      length += bytesRead;
+    }
+    if (length !== info.size) throw new FileRefused("changed while it was read");
+    return buffer.subarray(0, length);
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
 async function readHead(path: string, length: number): Promise<Uint8Array> {
-  const handle = await open(path, "r");
+  const handle = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   try {
     const buffer = Buffer.alloc(length);
     const { bytesRead } = await handle.read(buffer, 0, length, 0);
@@ -146,7 +194,8 @@ async function* sourceFiles(
       unsupported.push({ file: name, reason: `larger than ${PREPARE_LIMITS.fileBytes} bytes` });
       return;
     }
-    yield { name, size, read: () => readFile(path) };
+    // Held to the size counted against the input's bound, so a file grown since is not read.
+    yield { name, size, read: () => readRegularFile(path, size) };
   }
   async function* archive(path: string, name: string): AsyncGenerator<SourceFile> {
     let zip: ZipArchive;
@@ -255,12 +304,15 @@ async function prepareOutputDirectory(directory: string): Promise<void> {
 }
 
 /** Why a manifest cannot be registered, or undefined: Hue reads at most 32 MiB decoded and takes
- * at most 4 MiB on the wire, gzip as the upload sends it. Checked here, before any upload. */
-export function manifestTooLarge(bytes: Uint8Array): string | undefined {
+ * at most 4 MiB on the wire, gzip as the upload sends it. Checked here, before any upload. Given
+ * only the manifest's size, only the decoded bound is checked. */
+export function manifestTooLarge(bytes: Uint8Array | number): string | undefined {
   // No division by a name: the published package's import-boundary check reads one as a regex.
   const mebibytes = (value: number) => `${Math.ceil(value * 2 ** -20)} MiB`;
-  if (bytes.byteLength > traceImportLimits.manifestBytes)
-    return `The manifest is ${mebibytes(bytes.byteLength)}, over the ${mebibytes(traceImportLimits.manifestBytes)} Hue reads; prepare the input in smaller parts`;
+  const size = typeof bytes === "number" ? bytes : bytes.byteLength;
+  if (size > traceImportLimits.manifestBytes)
+    return `The manifest is ${mebibytes(size)}, over the ${mebibytes(traceImportLimits.manifestBytes)} Hue reads; prepare the input in smaller parts`;
+  if (typeof bytes === "number") return undefined;
   const wire = gzipSync(bytes, { level: 6 }).byteLength;
   if (wire > traceImportLimits.manifestWireBytes)
     return `The manifest is ${mebibytes(wire)} compressed, over the ${mebibytes(traceImportLimits.manifestWireBytes)} a registration takes; prepare the input in smaller parts`;
