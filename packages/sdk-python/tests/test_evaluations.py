@@ -1726,7 +1726,7 @@ def test_client_http_boundaries_and_hosted_controls(receiver):
         client.start_execution(
             str(uuid4()), str(uuid4()), idempotency_key="key", allow_uncertain_retry="false"
         )
-    receiver.reply(200, b'{"payload":"' + b"x" * (4 * 1024 * 1024) + b'"}')
+    receiver.reply(200, b'{"payload":"' + b"x" * 4_500_000 + b'"}')
     with pytest.raises(HueApiError):
         client.check_connection()
     run_id, job_id, item_id, scorer_id = [str(uuid4()) for _ in range(4)]
