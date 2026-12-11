@@ -12,6 +12,11 @@ refuses to publish a version without a matching entry below.
 
 #### Fixed
 
+- `runExperiment` and `hue eval` complete a case whose trace is past Hue's snapshot limits under
+  `traceNotAccepted` instead of leaving it incomplete: `fail_case` fails it with the evidence
+  omitted (`TraceEvidenceTooLarge`), `pending` keeps its true state. A request Hue refuses for one
+  case's own content (a 4xx other than 401, 403, 408 and 429) no longer stops new cases from
+  starting.
 - `waitForResults` and `hue eval` can report verdicts when multiple evaluators produce more than
   5,000 results for a run within the execution limit.
 

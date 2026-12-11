@@ -115,6 +115,8 @@ function fixture() {
   const partiallyRejectedCases = new Set<string>();
   const wire: string[] = [];
   let completeFailures = 0;
+  /** Cases whose trace Hue holds but cannot freeze: past the snapshot limits. */
+  const oversizedTraces = new Set<string>();
   let telemetryFailures = 0;
   let resultFailures = 0;
   let startFailures = 0;
@@ -379,6 +381,14 @@ function fixture() {
         const execution = executions.get(executionMatch[1])!;
         if (!executionMatch[2]) return send(execution);
         if (completeFailures-- > 0) return new Response(null, { status: 503 });
+        if (body.traceEvidence === "required" && oversizedTraces.has(execution.caseId))
+          return Response.json(
+            {
+              error: "Trace evidence exceeds the snapshot's limits",
+              diagnostic: "evidence_too_large",
+            },
+            { status: 413, headers: { "x-hue-diagnostic": "evidence_too_large" } },
+          );
         if (
           body.traceEvidence !== "omit" &&
           body.traceEvidence !== "pending" &&
@@ -496,6 +506,8 @@ function fixture() {
     wire,
     executions,
     failComplete: () => (completeFailures = 1),
+    /** Refuses every required completion of this case as past the snapshot limits (413). */
+    oversizeTrace: (caseId: string) => oversizedTraces.add(caseId),
     failTelemetry: () => (telemetryFailures = 1),
     /** Refuses the configured number of batch attempts carrying this case's root span. */
     rejectCase: (caseId: string, status = 401, attempts = 1) =>
@@ -871,6 +883,95 @@ describe("installed evaluation API and runner contract", () => {
     }
   });
 
+  test("a trace past the snapshot limits completes its case under the policy, and the run continues", async () => {
+    const completionsOf = (f: ReturnType<typeof fixture>) =>
+      f.requests
+        .filter((request) => request.path.endsWith("/complete"))
+        .map((request) => request.body);
+    const run = async (traceNotAccepted?: "fail_case" | "pending") => {
+      const f = fixture();
+      const exp = f.create();
+      // The first case's trace is too large to freeze; the second case's is not.
+      f.oversizeTrace(f.cases[0]!.id);
+      const hue = createHue({
+        apiKey: key,
+        baseUrl: f.baseUrl,
+        serviceName: "oversized-trace",
+        captureContent: false,
+      });
+      let calls = 0;
+      try {
+        const outcome = await runExperiment({
+          concurrency: 1,
+          client: f.client,
+          hue,
+          experimentId: exp.id,
+          checkpointDirectory: await directory(),
+          persistResultContent: true,
+          traceEvidence: { mode: "required" },
+          ...(traceNotAccepted ? { traceNotAccepted } : {}),
+          target: async () => {
+            calls++;
+            return "known completed output";
+          },
+        }).then(
+          (report) => ({ report }),
+          (error: unknown) => ({ error }),
+        );
+        return { outcome, calls, completions: completionsOf(f) };
+      } finally {
+        await hue.shutdownSafe();
+        f.server.stop(true);
+      }
+    };
+
+    // fail_case: the refused completion is sent again as a failed case with the trace omitted.
+    const failed = await run("fail_case");
+    expect(failed.outcome).toHaveProperty("report");
+    expect(failed.completions).toEqual([
+      expect.objectContaining({ state: "succeeded", traceEvidence: "required" }),
+      expect.objectContaining({
+        state: "error",
+        error: {
+          type: "TraceEvidenceTooLarge",
+          message: "trace_too_large: the trace is past Hue's snapshot limits",
+        },
+        traceEvidence: "omit",
+        omissionReason: "trace_too_large: the trace is past Hue's snapshot limits",
+      }),
+      expect.objectContaining({ state: "succeeded", traceEvidence: "required" }),
+    ]);
+    expect(failed.completions[0]!.idempotencyKey).toBe(failed.completions[1]!.idempotencyKey);
+    expect(failed.completions[1]).not.toHaveProperty("output");
+
+    // pending: the case keeps its true state and output; Hue settles the trace's omission.
+    const pending = await run("pending");
+    expect(pending.outcome).toHaveProperty("report");
+    expect(pending.completions[1]).toMatchObject({
+      state: "succeeded",
+      traceEvidence: "pending",
+      output: "known completed output",
+    });
+    expect(pending.completions[1]).not.toHaveProperty("omissionReason");
+    expect(
+      (pending.outcome as { report: Awaited<ReturnType<typeof runExperiment>> }).report
+        .tracePending,
+    ).toHaveLength(1);
+
+    // No policy: the refusal is the case's own failure. It is raised, and the next case still
+    // runs and completes instead of the run stopping at the first refused completion.
+    const stopped = await run();
+    expect(stopped.outcome).toHaveProperty("error");
+    expect((stopped.outcome as { error: HueApiError }).error).toMatchObject({
+      status: 413,
+      diagnostic: "evidence_too_large",
+    });
+    expect(stopped.calls).toBe(2);
+    expect(stopped.completions).toEqual([
+      expect.objectContaining({ traceEvidence: "required" }),
+      expect.objectContaining({ state: "succeeded", traceEvidence: "required" }),
+    ]);
+  });
   test("fail_case raises a checkpoint that cannot be saved instead of failing the case", async () => {
     const f = fixture();
     const exp = f.create();

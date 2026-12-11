@@ -211,10 +211,12 @@ Output and limits:
                                   (default: 1), each time with a fresh world for world cases
   --min-pass-rate <r>             With --repeat: share of a case's repetitions that must pass,
                                   0 to 1 (default: 1, every repetition)
-  --trace-not-accepted <policy>   A case whose telemetry Hue did not accept in time: fail_case
-                                  (default) completes it as failed with the evidence omitted;
-                                  pending completes it in its true state with the trace still to
-                                  arrive, which Hue attaches once its export is complete
+  --trace-not-accepted <policy>   A case whose telemetry Hue did not accept in time, or whose
+                                  trace is past Hue's snapshot limits: fail_case (default)
+                                  completes it as failed with the evidence omitted; pending
+                                  completes it in its true state with the trace still to arrive,
+                                  which Hue attaches once its export is complete (or omits, for
+                                  a trace past the limits)
   --timeout <seconds>             Per-call --command timeout, each conversation turn's
                                   included (default: 600)
   --wait <seconds>                Verdict wait after the run finishes (default: 300)
