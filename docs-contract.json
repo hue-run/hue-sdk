@@ -47,7 +47,7 @@
       "App-launched local agents",
       "Scorer forward compatibility"
     ],
-    "sha256": "sha256:cb29d149516ea508939651784ef6cf5709b6c745e18d9331ee1300d7877c76b1",
+    "sha256": "sha256:9281176c8bff784491493134488591cc39d9e34ce88d57ad3f75f1768e068ab2",
     "source": "COMPATIBILITY.md"
   },
   "packages": {
@@ -776,7 +776,7 @@
           "source": "packages/sdk-typescript/setup-events.schema.json"
         }
       },
-      "version": "0.32.0"
+      "version": "0.32.1"
     }
   },
   "repository": "https://github.com/hue-run/hue-sdk",
@@ -788,7 +788,7 @@
       "version": "0.8.28"
     },
     "name": "hue",
-    "sha256": "sha256:24afcd0789f89b34a37e5426f1cab1963a3032d22f7855ab0ae87c5b2543e785",
+    "sha256": "sha256:cb5dd010766ec03c68cb3f6bfecda9c84d5bfd3b997f8f1912ea6fef9e94ed2d",
     "source": "skills/hue/SKILL.md"
   }
 }

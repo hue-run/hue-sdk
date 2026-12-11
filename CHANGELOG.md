@@ -8,14 +8,13 @@ refuses to publish a version without a matching entry below.
 
 ## @hue-run/sdk (TypeScript)
 
-### Unreleased
+### [0.32.1] - 2026-12-11
 
 #### Fixed
 
 - `runExperiment` and `hue eval` end a case whose execution Hue already ended as
   `client_abandoned` (its runner missed the deadline) instead of stopping the run on the 409:
   the case is listed in `RunnerReport.abandoned`, the other cases run, and the run finishes.
-
 - `runExperiment` and `hue eval` complete a case whose trace is past Hue's snapshot limits under
   `traceNotAccepted` instead of leaving it incomplete: `fail_case` fails it with the evidence
   omitted (`TraceEvidenceTooLarge`), `pending` keeps its true state. A request Hue refuses for one
