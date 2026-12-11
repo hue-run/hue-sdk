@@ -8,7 +8,7 @@ refuses to publish a version without a matching entry below.
 
 ## @hue-run/sdk (TypeScript)
 
-### Unreleased
+### [0.32.2] - 2026-12-11
 
 #### Changed
 
@@ -2334,7 +2334,7 @@ No registry release is claimed until publication and registry acceptance complet
 
 ## hue-run (Python)
 
-### Unreleased
+### [0.16.2] - 2026-12-11
 
 #### Changed
 
