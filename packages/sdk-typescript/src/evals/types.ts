@@ -706,7 +706,12 @@ export interface Execution {
   subjectId?: string | null;
   /** Why the attempt ended in error, when it did: `client_abandoned` when Hue ended it because
    * the runner did not complete it in time. */
-  error?: { type: string; message?: string } | null;
+  error?: {
+    /** The error's type, such as `client_abandoned` or `TargetError`. */
+    type: string;
+    /** Its message, when the runner or Hue stored one. */
+    message?: string;
+  } | null;
 }
 /** A case within an experiment and its latest execution. */
 export interface ExperimentItem {
