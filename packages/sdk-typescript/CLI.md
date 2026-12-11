@@ -1359,7 +1359,7 @@ capability under the same `HUE_MCP_*` names. The agent key defaults to the slug 
 script name, past any interpreter and any word shaped `NAME=value` or `NAME+=value` (its value
 quoted, escaped or an expansion, across a line continuation, after an operator, inside a `sh -c`
 string, or any argument with `=` that `env` takes); such a word never reaches the key, the run
-name or the checkpoint path, and a command without one keeps its key. `--revision` is sent to Hue as the agent revision of every world.
+name or the checkpoint path, and a command without one keeps its key. `--revision` is sent to Hue as the agent revision of every world and of the run, which Hue shows as the run's agent version on its page and in `get_run`.
 
 `--worker` registers the adapter through `runLocalAgent()` with key `--agent-key` (default: the
 adapter filename slug), name `--agent-name` (default: the key), revision `--revision` (default:

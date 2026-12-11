@@ -1610,12 +1610,14 @@ describe("pinned scenarios", () => {
           name: "Custom name",
           config: { mode: "strict" },
         },
+        agentRevision: "main@4f2c9e1",
         persistResultContent: false,
         traceEvidence: { mode: "required" },
       });
+      // The run carries the revision under test, which Hue shows as its agent version.
       expect(fixture.experiments.get(named.experimentId)).toMatchObject({
         name: "Custom name",
-        config: { mode: "strict" },
+        config: { mode: "strict", agentRevision: "main@4f2c9e1" },
       });
       expect(
         fixture.experiments
