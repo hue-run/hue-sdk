@@ -511,11 +511,26 @@ function retry(previousExecutionId: string | undefined) {
 function systemic(error: unknown): boolean {
   // A saved outcome still waiting for its trace (`TraceExportUnacknowledgedError`) is not
   // systemic: the flush failed on an earlier attempt, telemetry may have recovered since, and
-  // the cases beside it can complete now; only a live export failure stops new cases.
+  // the cases beside it can complete now; only a live export failure stops new cases. Nor is a
+  // request Hue refused for the case's own content (a 4xx other than credentials, a timeout or
+  // rate limiting): the next case's request is a different one.
   return (
-    error instanceof HueApiError ||
+    (error instanceof HueApiError && !caseRefusal(error)) ||
     error instanceof HueExportError ||
     error instanceof TargetOutcomeUncertainError
+  );
+}
+function caseRefusal(error: HueApiError): boolean {
+  const status = error.status ?? 0;
+  return status >= 400 && status < 500 && ![401, 403, 408, 429].includes(status);
+}
+/** A required completion Hue refused because the case's trace is past the snapshot limits: no
+ * retry freezes the same trace, so the case completes under the `traceNotAccepted` policy. */
+function traceTooLarge(error: unknown): boolean {
+  return (
+    error instanceof HueApiError &&
+    error.status === 413 &&
+    error.diagnostic === "evidence_too_large"
   );
 }
 /** Runs every case, `concurrency` at a time. One case's own failure (an attempt without a saved
@@ -567,6 +582,28 @@ async function pool<T>(
 /** Turn a prepared completion into a pending one: the trace is declared but still to arrive,
  * and the span count the checkpoint recorded at the flush goes with it, so Hue freezes the trace
  * only once it holds every span the case ended, never a root span alone. */
+/** Completes a case without its trace evidence as failed, whatever it answered: the output and
+ * generated files are not attached, so no scorer can pass it, and local scores taken of them go. */
+function failWithoutEvidence(
+  prepared: Prepared,
+  type: string,
+  reason: string,
+  persistResultContent: boolean,
+) {
+  const {
+    traceEvidence: _required,
+    output: _output,
+    artifactIds: _artifacts,
+    primaryArtifactId: _primary,
+    ...complete
+  } = prepared.complete;
+  prepared.scores = [];
+  if (complete.state === "succeeded") {
+    complete.state = "error";
+    complete.error = { type, ...(persistResultContent ? { message: reason } : {}) };
+  }
+  prepared.complete = { ...complete, traceEvidence: "omit", omissionReason: reason.slice(0, 4000) };
+}
 function pendingCompletion(prepared: Prepared) {
   prepared.complete.traceEvidence = "pending";
   delete prepared.complete.omissionReason;
@@ -1249,28 +1286,12 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
           // export failure takes this path; a checkpoint that cannot be saved is raised above.
           const failed = checkpoint as Prepared;
           const issues = telemetryIssueCounts(exportError);
-          // Without its evidence the case fails whatever it answered: the output and generated
-          // files are not attached, so no scorer can pass it, and local scores taken of them go.
-          const {
-            traceEvidence: _required,
-            output: _output,
-            artifactIds: _artifacts,
-            primaryArtifactId: _primary,
-            ...complete
-          } = failed.complete;
-          failed.scores = [];
-          if (complete.state === "succeeded") {
-            complete.state = "error";
-            complete.error = {
-              type: "TelemetryNotAccepted",
-              ...(options.persistResultContent ? { message: describeTelemetryIssues(issues) } : {}),
-            };
-          }
-          failed.complete = {
-            ...complete,
-            traceEvidence: "omit",
-            omissionReason: describeTelemetryIssues(issues).slice(0, 4000),
-          };
+          failWithoutEvidence(
+            failed,
+            "TelemetryNotAccepted",
+            describeTelemetryIssues(issues),
+            options.persistResultContent,
+          );
           failed.exportState = "not_accepted";
           failed.telemetryIssues = issues;
           await store.write(file, failed);
@@ -1323,10 +1344,28 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
             }
           : undefined;
       if (!prepared.completion) {
-        prepared.completion = await options.client.completeExecution(
-          prepared.executionId,
-          prepared.complete,
-        );
+        prepared.completion = await options.client
+          .completeExecution(prepared.executionId, prepared.complete)
+          .catch(async (error: unknown) => {
+            if (
+              !traceTooLarge(error) ||
+              prepared.complete.traceEvidence !== "required" ||
+              (options.traceNotAccepted !== "pending" && options.traceNotAccepted !== "fail_case")
+            )
+              throw error;
+            // Refused whole, so nothing was recorded: the same key completes the case again,
+            // with the trace pending (Hue omits it, naming its size) or the case failed.
+            if (options.traceNotAccepted === "pending") pendingCompletion(prepared);
+            else
+              failWithoutEvidence(
+                prepared,
+                "TraceEvidenceTooLarge",
+                "trace_too_large: the trace is past Hue's snapshot limits",
+                options.persistResultContent,
+              );
+            await save();
+            return options.client.completeExecution(prepared.executionId, prepared.complete);
+          });
         for (const score of prepared.scores)
           score.payload.evaluationItemId = prepared.completion.evaluationItemId;
         await save();
