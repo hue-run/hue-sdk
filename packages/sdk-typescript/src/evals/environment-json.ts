@@ -45,8 +45,17 @@ export function environmentJson(
   if (Buffer.byteLength(JSON.stringify(value)) > maxBytes)
     throw new RangeError("Environment JSON exceeds byte limit");
 }
+/** The most a sealed World state read for local evaluators may hold: the bound Hue holds a
+ * World's start to (`64 MiB`), its records (`125,000`) and one record's bytes (`256 KiB`). */
+export const evidenceWorldBounds = {
+  bytes: 64 * 1024 * 1024,
+  nodes: 16_000_000,
+  entities: 125_000,
+  entityBytes: 262_144,
+} as const;
 export function validateEvidenceWorld(value: unknown): void {
-  environmentJson(value, 200_000, 35, 200_000);
+  const bounds = evidenceWorldBounds;
+  environmentJson(value, bounds.bytes, 35, bounds.nodes);
   if (!record(value) || Object.keys(value).length !== 1 || !record(value.collections))
     throw new TypeError("Expected an environment world");
   const collections = Object.entries(value.collections);
@@ -56,10 +65,11 @@ export function validateEvidenceWorld(value: unknown): void {
     if (!/^[a-z][a-z0-9_]{0,63}$/.test(name) || !record(entries))
       throw new TypeError("Invalid environment collection");
     for (const [id, entity] of Object.entries(entries)) {
-      if (++entities > 2000) throw new RangeError("Environment world exceeds 2000 entities");
+      if (++entities > bounds.entities)
+        throw new RangeError(`Environment world exceeds ${bounds.entities} entities`);
       if (!id.length || id.length > 200 || id === "__proto__" || !record(entity))
         throw new TypeError("Invalid environment entity");
-      environmentJson(entity);
+      environmentJson(entity, bounds.entityBytes, 32, bounds.entityBytes);
     }
   }
 }
