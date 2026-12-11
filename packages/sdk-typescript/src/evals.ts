@@ -39,6 +39,7 @@ export {
   TraceExportUnacknowledgedError,
 } from "./evals/runner.js";
 export type {
+  AbandonedExecution,
   RunExperimentOptions,
   RunExperimentTargetContext,
   RescoreOptions,

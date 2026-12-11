@@ -115,6 +115,8 @@ function fixture() {
   const partiallyRejectedCases = new Set<string>();
   const wire: string[] = [];
   let completeFailures = 0;
+  /** Cases whose execution Hue ends as client_abandoned before the runner completes it. */
+  const abandonedCases = new Set<string>();
   /** Cases whose trace Hue holds but cannot freeze: past the snapshot limits. */
   const oversizedTraces = new Set<string>();
   let telemetryFailures = 0;
@@ -381,6 +383,17 @@ function fixture() {
         const execution = executions.get(executionMatch[1])!;
         if (!executionMatch[2]) return send(execution);
         if (completeFailures-- > 0) return new Response(null, { status: 503 });
+        if (abandonedCases.has(execution.caseId)) {
+          // As Hue's sweep leaves an execution its runner did not complete in time.
+          Object.assign(execution, {
+            state: "error",
+            error: { type: "client_abandoned", message: "The runner did not complete it" },
+          });
+          return Response.json(
+            { error: "Execution was settled as client_abandoned" },
+            { status: 409 },
+          );
+        }
         if (body.traceEvidence === "required" && oversizedTraces.has(execution.caseId))
           return Response.json(
             {
@@ -506,6 +519,8 @@ function fixture() {
     wire,
     executions,
     failComplete: () => (completeFailures = 1),
+    /** Ends this case's execution as client_abandoned when its runner completes it (409). */
+    abandon: (caseId: string) => abandonedCases.add(caseId),
     /** Refuses every required completion of this case as past the snapshot limits (413). */
     oversizeTrace: (caseId: string) => oversizedTraces.add(caseId),
     failTelemetry: () => (telemetryFailures = 1),
@@ -971,6 +986,53 @@ describe("installed evaluation API and runner contract", () => {
       expect.objectContaining({ traceEvidence: "required" }),
       expect.objectContaining({ state: "succeeded", traceEvidence: "required" }),
     ]);
+  });
+  test("an execution Hue ended as client_abandoned ends its case, and the run still finishes", async () => {
+    const f = fixture();
+    const exp = f.create();
+    f.abandon(f.cases[0]!.id);
+    const hue = createHue({
+      apiKey: key,
+      baseUrl: f.baseUrl,
+      serviceName: "abandoned-execution",
+      captureContent: false,
+    });
+    let calls = 0;
+    const options = {
+      concurrency: 1,
+      client: f.client,
+      hue,
+      experimentId: exp.id,
+      checkpointDirectory: await directory(),
+      persistResultContent: true,
+      traceEvidence: { mode: "required" as const },
+      target: async () => {
+        calls++;
+        return "known completed output";
+      },
+    };
+    try {
+      const report = await runExperiment(options);
+      expect(calls).toBe(2);
+      expect(report.abandoned).toEqual([
+        {
+          caseId: f.cases[0]!.id,
+          caseKey: f.cases[0]!.externalKey,
+          executionId: expect.any(String),
+        },
+      ]);
+      expect(report.executions?.map((execution) => execution.caseId)).toEqual([f.cases[1]!.id]);
+      expect(f.requests.some((request) => request.path === `/experiments/${exp.id}/finish`)).toBe(
+        true,
+      );
+      // Resuming runs nothing again and reports the same case.
+      const resumed = await runExperiment(options);
+      expect(calls).toBe(2);
+      expect(resumed.abandoned).toEqual(report.abandoned);
+    } finally {
+      await hue.shutdownSafe();
+      f.server.stop(true);
+    }
   });
   test("fail_case raises a checkpoint that cannot be saved instead of failing the case", async () => {
     const f = fixture();
