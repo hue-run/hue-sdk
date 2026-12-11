@@ -19,6 +19,8 @@ refuses to publish a version without a matching entry below.
   starting.
 - `waitForResults` and `hue eval` can report verdicts when multiple evaluators produce more than
   5,000 results for a run within the execution limit.
+- `runSimulation` and simulation-only `hue eval` record `agentRevision` (`--revision`) in the
+  run's config, as direct and mixed runs already do, so Hue shows it as the run's agent version.
 
 ### [0.32.0] - 2026-12-04
 

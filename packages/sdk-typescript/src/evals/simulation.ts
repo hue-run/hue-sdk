@@ -685,6 +685,21 @@ async function allCases(client: EvaluationClient, versionId: string) {
   }
 }
 
+/** The run's config with the agent revision under test, which Hue shows as the run's agent
+ * version. A config that names its own revision, or is not an object, is sent unchanged. */
+function runConfig(config: JsonValue | undefined, agentRevision: string | undefined): JsonValue {
+  const value = config ?? {};
+  if (
+    agentRevision === undefined ||
+    !value ||
+    typeof value !== "object" ||
+    Array.isArray(value) ||
+    "agentRevision" in value
+  )
+    return value;
+  return { ...value, agentRevision };
+}
+
 async function resolveExperiment(
   options: RunSimulationOptions,
   definition: SimulationDefinition,
@@ -714,7 +729,7 @@ async function resolveExperiment(
         "Simulation",
       datasetVersionId,
       scorerVersionIds: [...scorerVersionIds],
-      config: definition.config ?? {},
+      config: runConfig(definition.config, options.agentRevision),
       ...(definition.caseIds ? { caseIds: [...definition.caseIds] } : {}),
       ...(definition.repetitions && definition.repetitions > 1
         ? { repetitions: definition.repetitions }
@@ -733,7 +748,7 @@ async function resolveExperiment(
     name: options.runName ?? definition.name,
     datasetVersionId,
     scorerVersionIds: scorers.versionIds,
-    config: definition.config ?? {},
+    config: runConfig(definition.config, options.agentRevision),
   });
   return {
     experimentId: created.id,
