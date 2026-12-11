@@ -2353,6 +2353,8 @@ No registry release is claimed until publication and registry acceptance complet
 
 ### [0.16.1] - 2026-12-06
 
+Never published to PyPI. Install 0.16.2, which includes every change below.
+
 #### Fixed
 
 - Restore correlated log export and clean shutdown with OpenTelemetry 1.46.
