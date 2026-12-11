@@ -213,7 +213,7 @@ describe("output collection never follows the agent's links", () => {
     await truncate(join(output, "huge.pdf"), 1.5 * 1024 * 1024 * 1024);
     const before = process.memoryUsage().rss;
     await expect(collectDirectOutputs(output)).rejects.toThrow(
-      "Generated file huge.pdf exceeds 25 MiB",
+      "Generated file huge.pdf exceeds 100 MiB",
     );
     expect(process.memoryUsage().rss - before).toBeLessThan(256 * 1024 * 1024);
   });

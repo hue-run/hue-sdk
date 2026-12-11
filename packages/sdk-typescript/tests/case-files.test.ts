@@ -281,7 +281,7 @@ test("addCase refuses files outside the artifact policy before any request", asy
   for (const files of [
     Array.from({ length: 33 }, (_, index) => png({ filename: `${index}.png` })),
     [png({ bytes: new Uint8Array() })],
-    [png({ bytes: new Uint8Array(25 * 1024 * 1024 + 1) })],
+    [png({ bytes: new Uint8Array(100 * 1024 * 1024 + 1) })],
   ])
     await expect(write(files)).rejects.toBeInstanceOf(RangeError);
   expect(calls.requests).toEqual([]);
@@ -325,18 +325,39 @@ test("addCase checks the case itself before uploading any file", async () => {
     [{ inputs: { x: Number.NaN } }, TypeError],
     [{ inputs: undefined }, TypeError],
     [{ expected: { bad: undefined } }, TypeError],
-    [{ inputs: "x".repeat(200_000) }, RangeError],
+    // One byte past Hue's 1 MiB bound on a case value: the string and its two quotes.
+    [{ inputs: "x".repeat(1_048_575) }, RangeError],
+    // One JSON value past Hue's 100,000: the array and its members.
+    [{ expected: values(100_000) }, RangeError],
     [{ metadata: ["not", "an", "object"] }, TypeError],
     [{ externalKey: "" }, TypeError],
     [{ externalKey: "k".repeat(201) }, TypeError],
     [{ externalKey: "key\ud800" }, TypeError],
     [{ expectedRevision: 0 }, TypeError],
     [{ environmentVersionId: "not-a-uuid" }, TypeError],
-    // Each value fits on its own, but the case as sent has more than 20,000 JSON values.
-    [{ inputs: values(10_500), expected: values(10_500) }, RangeError],
   ] as const)
     await expect(write(fields)).rejects.toBeInstanceOf(kind);
   expect(calls.requests).toEqual([]);
+});
+
+test("addCase sends a case whose values are each at Hue's 1 MiB and 100,000-value bounds", async () => {
+  const { client, versionId, calls } = receiver();
+  const inputs = "x".repeat(1_048_574);
+  const expected = Array.from({ length: 99_999 }, () => 1);
+  // `{"k":""}` is 8 bytes around the string.
+  const metadata = { k: "x".repeat(1_048_568) };
+  for (const value of [inputs, expected, metadata])
+    expect(Buffer.byteLength(JSON.stringify(value))).toBeLessThanOrEqual(1_048_576);
+  // About 3 MiB as sent, past the 1 MiB request bound of earlier releases.
+  await client.addCase(versionId, {
+    expectedRevision: 1,
+    externalKey: "largest",
+    inputs,
+    expected,
+    metadata,
+  });
+  expect(calls.cases).toHaveLength(1);
+  expect(calls.cases[0]).toMatchObject({ inputs, expected, metadata });
 });
 
 test("addCase pins an artifact once when a reference names the artifact a file uploads as", async () => {

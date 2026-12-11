@@ -13,7 +13,15 @@ import requests
 from .._otel_compat import suppress_instrumentation
 from ..transport import DEFAULT_BASE_URL, normalize_base_url, reject_positional_api_key
 from . import _invocations
-from ._json import MISSING, encode, json_value, uuid
+from ._json import (
+    CASE_VALUE_BYTES,
+    CASE_VALUE_NODES,
+    MISSING,
+    aggregate_bounds,
+    encode,
+    json_value,
+    uuid,
+)
 from ._media import MediaClient, _no_auth
 
 if TYPE_CHECKING:
@@ -191,8 +199,8 @@ def _product_run_fields(value: Any, kind: str) -> Any:
     return result
 
 
-# The bound of a request body as a whole.
-_REQUEST_BYTES = 1024 * 1024
+# The bounds of a request body as a whole: 4 MiB, holding several values each checked on its own.
+_REQUEST_BOUNDS = aggregate_bounds(4 * 1024 * 1024)
 
 
 def _check_case_write(
@@ -216,13 +224,13 @@ def _check_case_write(
         or len(external_key.encode("utf-16-le")) // 2 > 200
     ):
         raise ValueError("external_key must be 1–200 UTF-16 code units of well-formed text.")
-    json_value(inputs)
+    json_value(inputs, CASE_VALUE_BYTES, max_nodes=CASE_VALUE_NODES)
     if expected is not MISSING:
-        json_value(expected)
+        json_value(expected, CASE_VALUE_BYTES, max_nodes=CASE_VALUE_NODES)
     if metadata is not None:
         if not isinstance(metadata, dict):
             raise ValueError("metadata must be a dict.")
-        json_value(metadata)
+        json_value(metadata, CASE_VALUE_BYTES, max_nodes=CASE_VALUE_NODES)
 
 
 # Times a refused request is sent again before its refusal is the caller's error.
@@ -424,7 +432,7 @@ class EvaluationClient:
     def _request(
         self, method: str, path: str, body: Any = MISSING, *, idempotent: bool = False
     ) -> Any:
-        payload = None if body is MISSING else encode(json_value(body, _REQUEST_BYTES))
+        payload = None if body is MISSING else encode(json_value(body, **_REQUEST_BOUNDS))
         attempts = self._max_attempts if _retryable(method, body, idempotent) else 1
         attempt = 1
         while True:
@@ -474,7 +482,7 @@ class EvaluationClient:
                         size = 0
                         for chunk in response.iter_content(chunk_size=8192):
                             size += len(chunk)
-                            if size > 4 * 1024 * 1024:
+                            if size > 4_500_000:
                                 raise HueApiError(reason="malformed_response")
                             chunks.append(chunk)
                         return json.loads(
@@ -583,7 +591,7 @@ class EvaluationClient:
         uploaded, one file at a time, so no more than one file is held in memory; only bytes that
         match the checked SHA-256 are sent. An uploaded file must have one of the artifact content
         types, a name of 1–255 UTF-16 code units (a character above U+FFFF counts twice) without
-        surrogates, path separators or control characters, and 1 byte to 25 MiB. Every file and the
+        surrogates, path separators or control characters, and 1 byte to 100 MiB. Every file and the
         case itself (its revision, key, values and size) are checked before the first upload; a
         case Hue would refuse raises ``ValueError`` without a request. A file given by ``path``
         that changed after it was checked, or can no longer be read, raises ``ValueError`` before
@@ -611,7 +619,7 @@ class EvaluationClient:
                 external_key,
                 files,
                 before_upload=lambda stand_ins: json_value(
-                    {**body, "files": stand_ins}, _REQUEST_BYTES
+                    {**body, "files": stand_ins}, **_REQUEST_BOUNDS
                 ),
             )
         return self._request("POST", f"/dataset-versions/{version_id}/cases", body)
@@ -1175,7 +1183,7 @@ class EvaluationClient:
 
     @suppress_instrumentation()
     def download_artifact(self, artifact_id: str, *, max_bytes: int | None = None) -> bytes:
-        """Verified bytes of one ready artifact of this project, bounded to 25 MiB.
+        """Verified bytes of one ready artifact of this project, bounded to 100 MiB.
 
         With ``max_bytes`` the download stops one byte past it and raises ``ArtifactSizeError``.
         """
@@ -1183,7 +1191,7 @@ class EvaluationClient:
             isinstance(max_bytes, bool) or type(max_bytes) is not int or max_bytes < 0
         ):
             raise ValueError("max_bytes must be a non-negative integer.")
-        limit = 25 * 1024 * 1024
+        limit = 100 * 1024 * 1024
         try:
             attempt = 0
             while True:

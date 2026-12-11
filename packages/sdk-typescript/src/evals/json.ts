@@ -2,7 +2,10 @@ import { createHash } from "node:crypto";
 import type { JsonValue } from "../types.js";
 
 export type JsonBounds = { bytes: number; nodes: number; depth: number };
+/** Configuration, definitions and the other values Hue bounds at 200 KB. */
 export const valueBounds: JsonBounds = { bytes: 200_000, nodes: 20_000, depth: 32 };
+/** A case's inputs, expected value and metadata, an execution's output and a score's evidence. */
+export const caseValueBounds: JsonBounds = { bytes: 1_048_576, nodes: 100_000, depth: 32 };
 export function aggregateBounds(bytes: number): JsonBounds {
   return { bytes, nodes: Math.ceil(bytes / 2), depth: valueBounds.depth + 8 };
 }

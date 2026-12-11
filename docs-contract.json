@@ -47,7 +47,7 @@
       "App-launched local agents",
       "Scorer forward compatibility"
     ],
-    "sha256": "sha256:9281176c8bff784491493134488591cc39d9e34ce88d57ad3f75f1768e068ab2",
+    "sha256": "sha256:d4e059f5f8395b93e7a125f783f794beed29b32b3f3c019c9c02a00b218b9fa6",
     "source": "COMPATIBILITY.md"
   },
   "packages": {

@@ -10,6 +10,22 @@ refuses to publish a version without a matching entry below.
 
 ### Unreleased
 
+#### Changed
+
+- A case's `inputs`, `expected` and `metadata`, a target's output and a score's `evidence` may
+  each be 1 MiB (1,048,576 bytes of JSON) and 100,000 values, up from 200,000 bytes and 20,000
+  values; nesting stays at 32 levels. `addCase`, `addEvalSetCase`, `runExperiment`, `hue eval`
+  and `scoreLocally` check the new bounds, and an output past them still fails only its case as
+  `OutputTooLarge`. Evaluation request bodies may be 4 MiB (was 1 MiB). Configuration,
+  definitions and other JSON values keep their 200 KB bound.
+- Generated files, `CaseWrite.files` and `downloadArtifact` take files of up to 100 MiB (was
+  25 MiB), and `outputFileLimits.bytes` is 104,857,600. An artifact upload or download may take
+  up to 8 minutes (was 2). `recordFile`, `Attachment` and managed-target files keep 25 MiB.
+- A single response may hold up to 4,500,000 bytes (was 4 MiB), the most Hue sends, so a case or
+  execution read holding several 1 MiB values is not refused.
+- These changes need a Hue server released on or after 2026-12-11. An older server refuses a
+  value or file past the old bounds with a 413 or 422, for that case only.
+
 #### Fixed
 
 - `runExperiment`, `hue eval` and `runLocalAgent` give local scorers the sealed environment
@@ -2317,6 +2333,23 @@ No registry release is claimed until publication and registry acceptance complet
 - Documented runtime and integration matrix, including dependency-resolution and cross-language content and delivery boundaries; verified release archives and registry bytes.
 
 ## hue-run (Python)
+
+### Unreleased
+
+#### Changed
+
+- A case's `inputs`, `expected` and `metadata`, a target's output and a score's `evidence` may
+  each be 1 MiB (1,048,576 bytes of JSON) and 100,000 values, up from 200,000 bytes and 20,000
+  values; nesting stays at 32 levels. `add_case`, `add_eval_set_case`, `run_experiment` and
+  `score_locally` check the new bounds, and an output past them still fails only its case as
+  `OutputTooLarge`. Evaluation request bodies may be 4 MiB (was 1 MiB). Configuration,
+  definitions and other JSON values keep their 200 KB bound.
+- Case files (`files=` on `add_case` and `add_eval_set_case`) and `download_artifact` take files
+  of up to 100 MiB (was 25 MiB). `record_file` and `Attachment` keep 25 MiB.
+- A single response may hold up to 4,500,000 bytes (was 4 MiB), the most Hue sends, so a case or
+  execution read holding several 1 MiB values is not refused.
+- These changes need a Hue server released on or after 2026-12-11. An older server refuses a
+  value or file past the old bounds with a 413 or 422, for that case only.
 
 ### [0.16.1] - 2026-12-06
 

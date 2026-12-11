@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { Worker } from "node:worker_threads";
-import { aggregateBounds, digest, json, sourceDigest } from "./json.js";
+import { aggregateBounds, caseValueBounds, digest, json, sourceDigest } from "./json.js";
 import {
   environmentIncompleteReason,
   validateEnvironmentEvidence,
@@ -207,7 +207,8 @@ export async function scoreLocally(
   try {
     // Clone and validate inputs so a scorer cannot mutate another scorer's evidence.
     const { environment, ...ordinaryEvidence } = context;
-    json(ordinaryEvidence, aggregateBounds(1024 * 1024));
+    // Inputs, output, expected value and metadata of up to 1 MiB each, and the rest of the context.
+    json(ordinaryEvidence, aggregateBounds(8 * 1024 * 1024));
     if (environment !== undefined) validateEnvironmentEvidence(environment);
     const owned = structuredClone(context);
     if (definition.kind === "local_code") {
@@ -239,7 +240,10 @@ export async function scoreLocally(
   }
 }
 export function validateScore(value: Score, definition: ScorerDefinition): Score {
-  json(value);
+  // Hue bounds a score's evidence as it bounds a case value, and the rest as other values.
+  const { evidence: scoreEvidence, ...rest } = value as Score & { evidence?: unknown };
+  json(rest);
+  if (Object.hasOwn(value, "evidence")) json(scoreEvidence, caseValueBounds);
   const score = structuredClone(value);
   const keys = (object: object, allowed: string[]) => {
     if (Object.keys(object).some((key) => !allowed.includes(key)))

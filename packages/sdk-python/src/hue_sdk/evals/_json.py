@@ -15,9 +15,13 @@ class _Missing:
 
 
 MISSING = _Missing()
+# Configuration, definitions and the other values Hue bounds at 200 KB.
 VALUE_BYTES = 200_000
 VALUE_NODES = 20_000
 VALUE_DEPTH = 32
+# A case's inputs, expected value and metadata, an execution's output and a score's evidence.
+CASE_VALUE_BYTES = 1_048_576
+CASE_VALUE_NODES = 100_000
 
 
 class JsonLimitError(ValueError):

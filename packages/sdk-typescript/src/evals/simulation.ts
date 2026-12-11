@@ -11,7 +11,7 @@ import type {
 import { HueApiError, type EvaluationClient } from "./client.js";
 import { CheckpointStore, checkpointPath, checkpointSegment } from "./checkpoint.js";
 import { MAX_ENVIRONMENT_STEPS } from "./environment-evidence.js";
-import { aggregateBounds, digest, json } from "./json.js";
+import { aggregateBounds, caseValueBounds, digest, json } from "./json.js";
 import { normalizeScorerDefinitionForPublication } from "./scorer-publication.js";
 import type {
   ActualAgentManifestInputV2,
@@ -537,9 +537,9 @@ const normalizedCase = (
   environmentVersionId: string,
 ): Omit<CaseWrite, "expectedRevision"> => ({
   externalKey: value.externalKey,
-  inputs: json(value.inputs),
-  ...(Object.hasOwn(value, "expected") ? { expected: json(value.expected) } : {}),
-  metadata: json(value.metadata ?? {}) as Record<string, JsonValue>,
+  inputs: json(value.inputs, caseValueBounds),
+  ...(Object.hasOwn(value, "expected") ? { expected: json(value.expected, caseValueBounds) } : {}),
+  metadata: json(value.metadata ?? {}, caseValueBounds) as Record<string, JsonValue>,
   environmentVersionId,
 });
 
