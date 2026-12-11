@@ -25,10 +25,10 @@ from ._files import (
     verify_case_files,
 )
 from ._json import (
+    CASE_VALUE_BYTES,
+    CASE_VALUE_NODES,
     MISSING,
-    VALUE_BYTES,
     VALUE_DEPTH,
-    VALUE_NODES,
     JsonLimitError,
     json_value,
     uuid,
@@ -328,10 +328,10 @@ class OutputTooLargeError(ValueError):
 
     def __init__(self, limit: str) -> None:
         super().__init__(
-            f"The output is larger than {VALUE_BYTES:,} bytes of JSON, the most Hue stores for "
-            "one case; return a large result as a generated file"
+            f"The output is larger than {CASE_VALUE_BYTES:,} bytes of JSON, the most Hue stores "
+            "for one case; return a large result as a generated file"
             if limit == "bytes"
-            else f"The output has more than {VALUE_NODES:,} JSON values or nests deeper than "
+            else f"The output has more than {CASE_VALUE_NODES:,} JSON values or nests deeper than "
             f"{VALUE_DEPTH} levels, the most Hue stores for one case"
         )
 
@@ -626,7 +626,9 @@ def run_experiment(
                 raise ValueError("Case is not from the pinned dataset version.")
             # Validate before creating a remote execution. SDK/input failures are
             # not target failures, and cannot consume a case's execution slot.
-            target_inputs = copy.deepcopy(json_value(case["inputs"]))
+            target_inputs = copy.deepcopy(
+                json_value(case["inputs"], CASE_VALUE_BYTES, max_nodes=CASE_VALUE_NODES)
+            )
             target_config = copy.deepcopy(configuration)
             target_case = copy.deepcopy(case)
             # Pinned files are verified before an execution exists for the same reason. Only the
@@ -690,7 +692,7 @@ def run_experiment(
                         span.record_error(error)
                     if output is not MISSING:
                         try:
-                            json_value(output)
+                            json_value(output, CASE_VALUE_BYTES, max_nodes=CASE_VALUE_NODES)
                         except (JsonLimitError, MemoryError) as error:
                             # An output over the size, count or depth bounds, or too large to read
                             # in memory, is the target's own failure: the case completes as an error

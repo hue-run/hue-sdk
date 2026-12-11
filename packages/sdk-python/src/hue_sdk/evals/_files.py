@@ -24,7 +24,7 @@ from .types import CaseFileWrite, LocalFile
 TARGET_FILE_ROLES = ("source", "attached_template", "attached_reference", "original")
 _CASE_FILE_ROLES = (*TARGET_FILE_ROLES, "org_template", "evaluator_reference")
 _MAX_CASE_FILES = 32
-_MAX_FILE_BYTES = 25 * 1024 * 1024
+_MAX_FILE_BYTES = 100 * 1024 * 1024
 # The longest file name the runner writes, in UTF-8 bytes.
 _MAX_NAME_BYTES = 200
 
@@ -224,7 +224,7 @@ def _checked_file(path: object, label: str) -> _CheckedFile:
     if not stat.S_ISREG(info.st_mode):
         raise ValueError(f"{label} is not a regular file.")
     if info.st_size > _MAX_FILE_BYTES:
-        raise ValueError(f"{label} exceeds 25 MiB.")
+        raise ValueError(f"{label} exceeds 100 MiB.")
     digest, byte_size = hashlib.sha256(), 0
     try:
         with file.open("rb", buffering=0) as stream:
@@ -233,7 +233,7 @@ def _checked_file(path: object, label: str) -> _CheckedFile:
                 # A file that grew past the limit since its size was read is refused, not read
                 # whole.
                 if byte_size > _MAX_FILE_BYTES:
-                    raise ValueError(f"{label} exceeds 25 MiB.")
+                    raise ValueError(f"{label} exceeds 100 MiB.")
                 digest.update(chunk)
     except OSError as error:
         raise ValueError(f"{label} could not be read.") from error
@@ -256,7 +256,7 @@ def case_file_references(
     """The ``files`` of a case write as the case API takes them.
 
     References are kept; each file given as data or a path is checked against the artifact
-    policy (role, name, one of the artifact content types, 1 byte to 25 MiB) and uploaded as a
+    policy (role, name, one of the artifact content types, 1 byte to 100 MiB) and uploaded as a
     verified artifact. Every file is checked, and then ``before_upload`` is given the references
     with a stand-in ID for each upload, before the first upload. The reservation key names the
     version, the case's ``external_key``, the role and the bytes. Each artifact is pinned once
@@ -312,7 +312,7 @@ def case_file_references(
             if not byte_size:
                 raise ValueError(f"{label} is empty.")
             if byte_size > _MAX_FILE_BYTES:
-                raise ValueError(f"{label} exceeds 25 MiB.")
+                raise ValueError(f"{label} exceeds 100 MiB.")
             digest = hashlib.sha256(data).hexdigest() if isinstance(data, bytes) else data.sha256
             prepared.append(
                 {

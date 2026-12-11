@@ -23,12 +23,12 @@ export const targetFileRoles: readonly CaseFile["role"][] = [
   "attached_reference",
   "original",
 ];
-/** Hue's artifact policy: the pilot file size and the accepted document types. */
+/** Hue's artifact policy: the file size and the accepted document types. */
 export const outputFileLimits = {
   /** Maximum number of generated files per execution. */
   count: 32,
-  /** Maximum size of one generated file in bytes (25 MiB). */
-  bytes: 25 * 1024 * 1024,
+  /** Maximum size of one generated file in bytes (100 MiB). */
+  bytes: 100 * 1024 * 1024,
 } as const;
 /** Content types Hue accepts for generated files. */
 export const outputContentTypes: readonly string[] = [
@@ -375,7 +375,7 @@ export async function stageOutputFiles(
     if (!bytes) throw new OutputFileError(`Generated file ${filename} could not be read`);
     if (!bytes.byteLength) throw new OutputFileError(`Generated file ${filename} is empty`);
     if (bytes.byteLength > outputFileLimits.bytes)
-      throw new OutputFileError(`Generated file ${filename} exceeds 25 MiB`);
+      throw new OutputFileError(`Generated file ${filename} exceeds 100 MiB`);
     const path = join(root, filename);
     await writePrivate(path, bytes);
     staged.push({
@@ -649,7 +649,7 @@ async function checkedFile(
     throw unreadable(error);
   });
   if (!info.isFile()) throw new TypeError(`${label} is not a regular file`);
-  if (info.size > outputFileLimits.bytes) throw new RangeError(`${label} exceeds 25 MiB`);
+  if (info.size > outputFileLimits.bytes) throw new RangeError(`${label} exceeds 100 MiB`);
   const handle = await open(path, "r").catch((error: unknown) => {
     throw unreadable(error);
   });
@@ -666,7 +666,7 @@ async function checkedFile(
       if (!bytesRead) break;
       byteSize += bytesRead;
       // A file that grew past the limit since its size was read is refused, not read whole.
-      if (byteSize > outputFileLimits.bytes) throw new RangeError(`${label} exceeds 25 MiB`);
+      if (byteSize > outputFileLimits.bytes) throw new RangeError(`${label} exceeds 100 MiB`);
       hash.update(slice.subarray(0, bytesRead));
     }
     return { path, label, byteSize, sha256: hash.digest("hex"), scratch };
@@ -681,7 +681,7 @@ const STAND_IN_ID = "00000000-0000-4000-8000-000000000000";
 /**
  * The `files` of a case write as the case API takes them: references kept, and each file given
  * as bytes or a path checked against the artifact policy (role, name, one of
- * `outputContentTypes`, 1 byte to 25 MiB) and uploaded as a verified artifact. Every file is
+ * `outputContentTypes`, 1 byte to 100 MiB) and uploaded as a verified artifact. Every file is
  * checked, and then `beforeUpload` is given the references with a stand-in ID for each upload,
  * before the first upload. The reservation key names the version, the case's `externalKey`, the
  * role and the bytes, so the same write sent again reuses its artifacts. Each artifact is pinned
@@ -746,7 +746,7 @@ export async function caseFileReferences(
       const body = file.bytes ?? (await checkedFile(file.path, label, scratch));
       const byteSize = body instanceof Uint8Array ? body.byteLength : body.byteSize;
       if (!byteSize) throw new RangeError(`${label} is empty`);
-      if (byteSize > outputFileLimits.bytes) throw new RangeError(`${label} exceeds 25 MiB`);
+      if (byteSize > outputFileLimits.bytes) throw new RangeError(`${label} exceeds 100 MiB`);
       const digest = body instanceof Uint8Array ? sha256(body) : body.sha256;
       prepared.push({
         role: file.role,

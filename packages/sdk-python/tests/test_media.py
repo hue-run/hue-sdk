@@ -30,6 +30,7 @@ from hue_sdk.evals import (
     MediaResolveFailure,
     rehydrate_media,
 )
+from hue_sdk.evals._json import encode
 
 KEY = "synthetic-media-key"
 TRACE_ID = "4bf92f3577b34da6a3ce929d0e0e4736"
@@ -888,7 +889,7 @@ def test_add_case_with_a_corrected_content_type_reserves_a_new_artifact_for_it(h
                 role="source",
                 filename="a.png",
                 content_type="image/png",
-                data=bytes(25 * 1024 * 1024 + 1),
+                data=bytes(100 * 1024 * 1024 + 1),
             )
         ],
         [
@@ -967,15 +968,16 @@ def test_add_case_counts_a_file_name_in_utf16_code_units_as_hue_does_before_any_
         {"inputs": {"x": float("nan")}},
         {"inputs": {"when": object()}},
         {"expected": {"x": float("inf")}},
-        {"inputs": "x" * 200_000},
+        # One byte past Hue's 1 MiB bound on a case value: the string and its two quotes.
+        {"inputs": "x" * 1_048_575},
+        # One JSON value past Hue's 100,000: the list and its members.
+        {"expected": [1] * 100_000},
         {"metadata": ["not", "a", "dict"]},
         {"external_key": ""},
         {"external_key": "k" * 201},
         {"external_key": "key\ud800"},
         {"expected_revision": 0},
         {"expected_revision": True},
-        # Each value fits on its own, but the case as sent has more than 20,000 JSON values.
-        {"inputs": [1] * 10_500, "expected": [1] * 10_500},
     ],
 )
 def test_add_case_checks_the_case_itself_before_uploading_any_file(hue, fields):
@@ -991,6 +993,30 @@ def test_add_case_checks_the_case_itself_before_uploading_any_file(hue, fields):
     with pytest.raises(ValueError):
         hue.client().add_case(str(uuid4()), **arguments)
     assert hue.seen == []
+
+
+def test_add_case_sends_a_case_whose_values_are_each_at_hues_1_mib_and_100000_value_bounds(hue):
+    inputs = "x" * 1_048_574
+    expected = [1] * 99_999
+    # `{"k": ""}` is 8 bytes around the string in compact JSON.
+    metadata = {"k": "x" * 1_048_568}
+    for value in (inputs, expected, metadata):
+        assert len(encode(value)) <= 1_048_576
+    # About 3 MiB as sent, past the 1 MiB request bound of earlier releases.
+    hue.client().add_case(
+        str(uuid4()),
+        expected_revision=1,
+        external_key="largest",
+        inputs=inputs,
+        expected=expected,
+        metadata=metadata,
+    )
+    assert len(hue.cases) == 1
+    assert (hue.cases[0]["inputs"], hue.cases[0]["expected"], hue.cases[0]["metadata"]) == (
+        inputs,
+        expected,
+        metadata,
+    )
 
 
 def test_add_case_pins_an_artifact_once_when_a_reference_names_the_artifact_a_file_uploads_as(

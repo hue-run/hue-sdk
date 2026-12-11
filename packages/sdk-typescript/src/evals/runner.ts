@@ -23,7 +23,7 @@ import {
   uploadOutputFiles,
   type StagedOutputFile,
 } from "./files.js";
-import { json, uuid, valueBounds } from "./json.js";
+import { caseValueBounds, json, uuid } from "./json.js";
 import { executableHere, persistedScore, scoreLocally, validateScorerBindings } from "./scorers.js";
 import {
   TargetResult,
@@ -77,7 +77,7 @@ const outputLimits = new Map([
   ["JSON exceeds byte limit", "bytes"],
   ["JSON exceeds depth/node limits", "structure"],
 ]);
-/** `200000` as `200,000`, without depending on the runtime's locale data. */
+/** `1048576` as `1,048,576`, without depending on the runtime's locale data. */
 const grouped = (value: number) => String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 /** A target's output beyond what Hue stores for one case. Recorded as that case's error (type
  * `OutputTooLarge`), never thrown: the other cases keep running. */
@@ -85,8 +85,8 @@ class OutputTooLargeError extends Error {
   constructor(limit: string) {
     super(
       limit === "bytes"
-        ? `The output is larger than ${grouped(valueBounds.bytes)} bytes of JSON, the most Hue stores for one case; return a large result as a generated file`
-        : `The output has more than ${grouped(valueBounds.nodes)} JSON values or nests deeper than ${valueBounds.depth} levels, the most Hue stores for one case`,
+        ? `The output is larger than ${grouped(caseValueBounds.bytes)} bytes of JSON, the most Hue stores for one case; return a large result as a generated file`
+        : `The output has more than ${grouped(caseValueBounds.nodes)} JSON values or nests deeper than ${caseValueBounds.depth} levels, the most Hue stores for one case`,
     );
     this.name = "OutputTooLargeError";
   }
@@ -1053,7 +1053,7 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
           throw new Error("Case is not from the pinned dataset version");
         // Validate before creating a remote execution. SDK/input failures are not
         // target failures and cannot consume a case's execution slot.
-        const targetInputs = json(frozenCase.inputs);
+        const targetInputs = json(frozenCase.inputs, caseValueBounds);
         const targetConfig = json(experiment.config);
         // Pinned input files are verified before an execution exists for the same reason. Only
         // the agent-visible ones are saved now: evaluator-only files a local code evaluator needs
@@ -1142,7 +1142,7 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
               // Output validation is outside the target catch: a successful target never becomes an agent error because upload serialization failed.
               if (output !== undefined) {
                 try {
-                  output = json(output);
+                  output = json(output, caseValueBounds);
                 } catch (error) {
                   // An output over the size, count or depth bounds is the target's own failure, as
                   // a file it cannot deliver is: the case completes as an error and the run goes

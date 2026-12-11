@@ -295,7 +295,7 @@ export interface CaseFileReference {
  * client uploads as a verified artifact, from `bytes` or read from `path`: hashed a slice at a
  * time when the case is checked, then read again as it is uploaded, one file at a time. An
  * uploaded file must have one of `outputContentTypes`, a well-formed name of 1–255 UTF-16 code
- * units without path separators or control characters, and 1 byte to 25 MiB.
+ * units without path separators or control characters, and 1 byte to 100 MiB.
  */
 export type CaseFileWrite =
   | (CaseFileReference & {

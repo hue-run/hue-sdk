@@ -1,7 +1,7 @@
 import { z } from "zod/v4";
 import { isLoopbackHost, validateOptions } from "../config.js";
 import type { ProjectConnection } from "../types.js";
-import { json, uuid, valueBounds } from "./json.js";
+import { aggregateBounds, caseValueBounds, json, uuid, valueBounds } from "./json.js";
 import { MediaClient } from "./media.js";
 import {
   createEvalInvocationInput,
@@ -302,8 +302,8 @@ function productRunFields<T>(value: unknown, kind: "run" | "scoring" | "result")
     result.scoring = result.evaluation;
   return result as T;
 }
-/** The bounds of a request body as a whole: 1 MiB, with each value's node and depth bounds. */
-const REQUEST_BOUNDS = { ...valueBounds, bytes: 1024 * 1024 };
+/** The bounds of a request body as a whole: 4 MiB, holding several values each checked on its own. */
+const REQUEST_BOUNDS = aggregateBounds(4 * 1024 * 1024);
 /** A request body as it is sent: checked as JSON within `bounds`. Optional top-level fields are
  * omitted intentionally; nested undefined remains invalid. */
 function payloadOf(body: object, bounds: typeof REQUEST_BOUNDS): string {
@@ -333,12 +333,12 @@ function checkCaseWrite(input: CaseWrite): void {
     key.includes("\u0000")
   )
     throw new TypeError("externalKey must be 1–200 UTF-16 code units of well-formed text");
-  json(input.inputs, valueBounds);
-  if (input.expected !== undefined) json(input.expected, valueBounds);
+  json(input.inputs, caseValueBounds);
+  if (input.expected !== undefined) json(input.expected, caseValueBounds);
   if (input.metadata !== undefined) {
     if (!input.metadata || typeof input.metadata !== "object" || Array.isArray(input.metadata))
       throw new TypeError("metadata must be an object");
-    json(input.metadata, valueBounds);
+    json(input.metadata, caseValueBounds);
   }
   if (input.environmentVersionId !== undefined && input.environmentVersionId !== null)
     uuid(input.environmentVersionId);
@@ -531,7 +531,7 @@ export class EvaluationClient {
           const { done, value } = await reader.read();
           if (done) break;
           size += value.byteLength;
-          if (size > 4 * 1024 * 1024) throw new Error("Oversized response");
+          if (size > 4_500_000) throw new Error("Oversized response");
           chunks.push(value);
         }
       } finally {
@@ -542,7 +542,7 @@ export class EvaluationClient {
       throw new HueApiError();
     }
   }
-  /** Verified bytes of one ready artifact in this project, bounded to the 25 MiB pilot file size.
+  /** Verified bytes of one ready artifact in this project, bounded to the 100 MiB file size.
    * With `maxBytes`, the download stops one byte past it and throws `ArtifactSizeError`. */
   async downloadArtifact(id: string, options: { maxBytes?: number } = {}): Promise<Uint8Array> {
     const expected = options.maxBytes;
@@ -554,7 +554,7 @@ export class EvaluationClient {
         method: "GET",
         headers: { Authorization: `Bearer ${this.#apiKey}` },
         redirect: "error",
-        signal: AbortSignal.timeout(Math.max(this.timeoutMillis, 120_000)),
+        signal: AbortSignal.timeout(Math.max(this.timeoutMillis, 480_000)),
       }),
     );
     if (!response.ok) {
@@ -572,7 +572,7 @@ export class EvaluationClient {
           if (done) break;
           size += value.byteLength;
           if (expected !== undefined && size > expected) throw new ArtifactSizeError(expected);
-          if (size > 25 * 1024 * 1024) throw new Error("Oversized artifact");
+          if (size > 100 * 1024 * 1024) throw new Error("Oversized artifact");
           chunks.push(value);
         }
       } finally {
@@ -621,7 +621,7 @@ export class EvaluationClient {
         body,
         ...(byteSize !== undefined ? { duplex: "half" } : {}),
         redirect: "error",
-        signal: AbortSignal.timeout(Math.max(this.timeoutMillis, 120_000)),
+        signal: AbortSignal.timeout(Math.max(this.timeoutMillis, 480_000)),
       });
     } catch {
       throw new HueApiError();

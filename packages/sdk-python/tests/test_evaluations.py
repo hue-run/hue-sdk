@@ -50,7 +50,14 @@ from hue_sdk.evals import (
     score_locally,
 )
 from hue_sdk.evals._checkpoint import CheckpointStore
-from hue_sdk.evals._json import JsonLimitError, _utf16_order, encode, json_value
+from hue_sdk.evals._json import (
+    CASE_VALUE_BYTES,
+    CASE_VALUE_NODES,
+    JsonLimitError,
+    _utf16_order,
+    encode,
+    json_value,
+)
 
 
 @pytest.fixture
@@ -1072,13 +1079,14 @@ def test_start_ambiguity_and_serialization_failure_never_reinvoke(evaluation_rec
     ("output", "message"),
     [
         (
-            "x" * 250_000,
-            "The output is larger than 200,000 bytes of JSON, the most Hue stores for one case; "
+            # One byte past 1 MiB of JSON: the string and its two quotes.
+            "x" * 1_048_575,
+            "The output is larger than 1,048,576 bytes of JSON, the most Hue stores for one case; "
             "return a large result as a generated file",
         ),
         (
             functools.reduce(lambda inner, _: [inner], range(40), "leaf"),
-            "The output has more than 20,000 JSON values or nests deeper than 32 levels, the most "
+            "The output has more than 100,000 JSON values or nests deeper than 32 levels, the most "
             "Hue stores for one case",
         ),
     ],
@@ -1090,10 +1098,12 @@ def test_output_over_the_case_bounds_fails_that_case_and_the_run_goes_on(
     later = str(uuid4())
     evaluation_receiver.extra_cases[later] = {}
     calls = []
+    # Exactly 1 MiB of JSON.
+    fits = "x" * 1_048_574
 
     def target(_inputs, context):
         calls.append(context.item["id"])
-        return output if context.item["id"] == evaluation_receiver.case_id else "fits"
+        return output if context.item["id"] == evaluation_receiver.case_id else fits
 
     arguments = options(evaluation_receiver, tmp_path, target, persist=persist)
     arguments["concurrency"] = 1
@@ -1110,7 +1120,7 @@ def test_output_over_the_case_bounds_fails_that_case_and_the_run_goes_on(
         assert calls == [evaluation_receiver.case_id, later]
         completed = evaluation_receiver.extra_cases[later]["complete_body"]
         assert completed["state"] == "succeeded"
-        assert completed.get("output") == ("fits" if persist else None)
+        assert completed.get("output") == (fits if persist else None)
         assert any(path.endswith("/finish") for _, path, *_ in evaluation_receiver.requests)
         # The saved outcomes resume without invoking the target again.
         assert run_experiment(**arguments) == report and len(calls) == 2
@@ -1184,6 +1194,12 @@ def test_object_keys_are_not_counted_as_values_as_in_the_typescript_sdk():
     json_value({f"k{index}": index for index in range(19_999)}, max_bytes=1_000_000)
     with pytest.raises(JsonLimitError) as refused:
         json_value({f"k{index}": index for index in range(20_000)}, max_bytes=1_000_000)
+    assert refused.value.limit == "structure"
+    # A case value, an output or a score's evidence may hold 100,000 values.
+    case_bounds = {"max_bytes": CASE_VALUE_BYTES, "max_nodes": CASE_VALUE_NODES}
+    json_value({f"{index}": 0 for index in range(99_999)}, **case_bounds)
+    with pytest.raises(JsonLimitError) as refused:
+        json_value({f"{index}": 0 for index in range(100_000)}, **case_bounds)
     assert refused.value.limit == "structure"
 
 
@@ -1349,10 +1365,10 @@ def test_an_output_the_process_cannot_hold_fails_its_case_as_too_large(
     output = "an output the process cannot hold"
     checked = runner_module.json_value
 
-    def exhausted(value, *args):
+    def exhausted(value, *args, **kwargs):
         if value == output:
             raise MemoryError
-        return checked(value, *args)
+        return checked(value, *args, **kwargs)
 
     monkeypatch.setattr(runner_module, "json_value", exhausted)
     arguments = options(evaluation_receiver, tmp_path, lambda *_args: output, persist=False)
@@ -1547,6 +1563,36 @@ def test_builtin_types_schema_process_and_local_error_boundaries():
     )
 
 
+def test_a_local_scorer_sees_case_values_of_1_mib_each_and_returns_evidence_of_up_to_1_mib():
+    # `{"k":""}` is 8 bytes around the string: exactly 1 MiB, and one byte past it.
+    local = define_local_scorer(
+        source="evidence source",
+        entrypoint="score",
+        metrics=[{"name": "quality", "type": "number", "min": 0, "max": 1}],
+        score=lambda seen: {
+            "state": "scored",
+            "metrics": [{"name": "quality", "value": 1}],
+            "evidence": {"k": "x" * (seen["metadata"]["size"] - 8)},
+        },
+    )
+    full = "x" * 1_048_574
+
+    def scored(size: int) -> dict[str, object]:
+        context = {
+            "inputs": full,
+            "has_output": True,
+            "output": full,
+            "has_expected": True,
+            "expected": full,
+            "metadata": {"size": size},
+            "execution_state": "succeeded",
+        }
+        return score_locally({"definition": local.definition}, context, scorers=[local])
+
+    assert scored(1_048_576)["state"] == "scored"
+    assert scored(1_048_577) == {"state": "error", "error": {"type": "LocalScorerError"}}
+
+
 @pytest.mark.parametrize("cancelled", [False, True])
 def test_async_target_errors_and_cancellation_stay_distinct_and_redacted(
     evaluation_receiver, tmp_path, cancelled
@@ -1680,7 +1726,7 @@ def test_client_http_boundaries_and_hosted_controls(receiver):
         client.start_execution(
             str(uuid4()), str(uuid4()), idempotency_key="key", allow_uncertain_retry="false"
         )
-    receiver.reply(200, b'{"payload":"' + b"x" * (4 * 1024 * 1024) + b'"}')
+    receiver.reply(200, b'{"payload":"' + b"x" * 4_500_000 + b'"}')
     with pytest.raises(HueApiError):
         client.check_connection()
     run_id, job_id, item_id, scorer_id = [str(uuid4()) for _ in range(4)]

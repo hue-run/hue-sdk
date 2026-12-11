@@ -11,7 +11,14 @@ import sys
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from ._json import encode, json_equal, json_value
+from ._json import (
+    CASE_VALUE_BYTES,
+    CASE_VALUE_NODES,
+    aggregate_bounds,
+    encode,
+    json_equal,
+    json_value,
+)
 from .types import LocalScorer, Score, ScoreContext
 
 
@@ -193,8 +200,10 @@ def score_locally(
         # the context is JSON.
         files = context.get("files")
         owned = copy.deepcopy(
+            # Inputs, output, expected value and metadata of up to 1 MiB each, and the rest.
             json_value(
-                {key: value for key, value in context.items() if key != "files"}, 1024 * 1024
+                {key: value for key, value in context.items() if key != "files"},
+                **aggregate_bounds(8 * 1024 * 1024),
             )
         )
         definition = version["definition"]
@@ -236,7 +245,14 @@ def score_locally(
 
 
 def validate_score(value: Score, definition: dict[str, Any]) -> Score:
-    score = copy.deepcopy(json_value(value))
+    # Hue bounds a score's evidence as it bounds a case value, and the rest as other values.
+    has_evidence = isinstance(value, dict) and "evidence" in value
+    json_value(
+        {key: item for key, item in value.items() if key != "evidence"} if has_evidence else value
+    )
+    if has_evidence:
+        json_value(value["evidence"], CASE_VALUE_BYTES, max_nodes=CASE_VALUE_NODES)
+    score = copy.deepcopy(value)
     state = score.get("state")
     allowed = (
         {"state", "metrics", "explanation", "evidence"}

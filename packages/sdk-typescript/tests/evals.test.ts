@@ -640,6 +640,32 @@ describe("local evaluation scorers", () => {
       }),
     ).toEqual({ state: "error", error: { type: "LocalScorerError" } });
   });
+  test("a local scorer sees case values of 1 MiB each and returns evidence of up to 1 MiB", async () => {
+    // `{"k":""}` is 8 bytes around the string: exactly 1 MiB, and one byte past it.
+    const evidence = (bytes: number) => ({ k: "x".repeat(bytes - 8) });
+    const scorer = defineLocalScorer({
+      source: "evidence-v1",
+      entrypoint: "score",
+      metrics: [{ name: "quality", type: "number", min: 0, max: 1 }],
+      score: (seen) => ({
+        state: "scored",
+        metrics: [{ name: "quality", value: 1 }],
+        evidence: evidence(seen.metadata.size as number),
+      }),
+    });
+    const full = "x".repeat(1_048_574);
+    const scored = (size: number) =>
+      scoreLocally(
+        version(scorer.definition),
+        { ...context(full, full), inputs: full, metadata: { size } },
+        { scorers: [scorer] },
+      );
+    expect(await scored(1_048_576)).toMatchObject({ state: "scored" });
+    expect(await scored(1_048_577)).toEqual({
+      state: "error",
+      error: { type: "LocalScorerError" },
+    });
+  });
 });
 
 describe("checkpoint paths", () => {
@@ -2242,7 +2268,8 @@ describe("installed evaluation API and runner contract", () => {
         }),
       ).rejects.toThrow("JSON");
       let expanded: JsonValue = { value: true };
-      for (let depth = 0; depth < 15; depth++) expanded = [expanded, expanded];
+      // About 196,000 JSON values once each shared reference is expanded, past Hue's 100,000.
+      for (let depth = 0; depth < 16; depth++) expanded = [expanded, expanded];
       const requestCount = f.requests.length;
       await expect(
         f.client.addCase(dataset.versions[0].id, {
@@ -3102,8 +3129,8 @@ describe("installed evaluation API and runner contract", () => {
           traceEvidence: { mode: "required" },
           target: (_inputs, context) => {
             calls.push(context.item.externalKey);
-            // 250 KB of JSON for the first case; the second answers normally.
-            return context.item.externalKey === "text" ? "x".repeat(250_000) : { ok: true };
+            // One byte past 1 MiB of JSON for the first case; exactly 1 MiB for the second.
+            return "x".repeat(context.item.externalKey === "text" ? 1_048_575 : 1_048_574);
           },
         });
         // The run finished: both cases were run and completed, the oversized one as an error.
@@ -3125,7 +3152,7 @@ describe("installed evaluation API and runner contract", () => {
           ...(persistResultContent
             ? {
                 message:
-                  "The output is larger than 200,000 bytes of JSON, the most Hue stores for one case; return a large result as a generated file",
+                  "The output is larger than 1,048,576 bytes of JSON, the most Hue stores for one case; return a large result as a generated file",
               }
             : {}),
         });
@@ -3170,7 +3197,7 @@ describe("installed evaluation API and runner contract", () => {
         {
           type: "OutputTooLarge",
           message:
-            "The output has more than 20,000 JSON values or nests deeper than 32 levels, the most Hue stores for one case",
+            "The output has more than 100,000 JSON values or nests deeper than 32 levels, the most Hue stores for one case",
         },
       ]);
     } finally {
