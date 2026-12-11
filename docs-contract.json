@@ -368,6 +368,7 @@
         },
         "@hue-run/sdk/evals": {
           "publicExports": [
+            "AbandonedExecution",
             "ActualAgentManifestInputV2",
             "ActualAgentManifestV2",
             "ArtifactReservation",

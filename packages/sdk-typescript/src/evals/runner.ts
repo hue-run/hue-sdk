@@ -335,8 +335,20 @@ export interface RunnerReport {
   /** Cases completed with their trace evidence pending, under `traceNotAccepted: "pending"`;
    * absent when there were none. */
   tracePending?: TracePending[];
+  /** Cases whose execution Hue ended as `client_abandoned` before this runner completed it, so
+   * they have no subject or scores; absent when there were none. */
+  abandoned?: AbandonedExecution[];
 }
 
+/** A case whose execution Hue ended as `client_abandoned` before the runner completed it. */
+export interface AbandonedExecution {
+  /** Frozen case ID. */
+  caseId: string;
+  /** The case's external key. */
+  caseKey: string;
+  /** The execution Hue ended; start a new run to execute the case again. */
+  executionId: string;
+}
 /** A case completed with its trace still to arrive. */
 export interface TracePending {
   /** Frozen case ID. */
@@ -518,6 +530,13 @@ function systemic(error: unknown): boolean {
     (error instanceof HueApiError && !caseRefusal(error)) ||
     error instanceof HueExportError ||
     error instanceof TargetOutcomeUncertainError
+  );
+}
+function abandonedByHue(execution: Execution): boolean {
+  return (
+    execution.state !== "started" &&
+    !execution.subjectId &&
+    execution.error?.type === "client_abandoned"
   );
 }
 function caseRefusal(error: HueApiError): boolean {
@@ -1344,9 +1363,18 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
             }
           : undefined;
       if (!prepared.completion) {
-        prepared.completion = await options.client
+        const completion = await options.client
           .completeExecution(prepared.executionId, prepared.complete)
           .catch(async (error: unknown) => {
+            // Hue ended the execution itself (`client_abandoned`, the runner having missed its
+            // deadline): it is terminal without a subject and refuses every completion, so the
+            // case ends here and the run can still finish.
+            if (
+              error instanceof HueApiError &&
+              error.status === 409 &&
+              abandonedByHue(await options.client.getExecution(prepared.executionId))
+            )
+              return null;
             if (
               !traceTooLarge(error) ||
               prepared.complete.traceEvidence !== "required" ||
@@ -1366,6 +1394,15 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
             await save();
             return options.client.completeExecution(prepared.executionId, prepared.complete);
           });
+        if (!completion) {
+          (report.abandoned ??= []).push({
+            caseId: item.id,
+            caseKey: item.externalKey,
+            executionId: prepared.executionId,
+          });
+          return;
+        }
+        prepared.completion = completion;
         for (const score of prepared.scores)
           score.payload.evaluationItemId = prepared.completion.evaluationItemId;
         await save();
