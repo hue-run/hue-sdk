@@ -256,6 +256,9 @@ establish hosted provider availability.
 the registered key/revision; it does not send executable code or shell commands. Keep the
 checkpoint directory private and durable. The worker persists result content and requires
 acknowledged trace evidence; a case pinned to a world also requires sealed environment evidence.
+Local scorers receive that evidence whole: a World too large for one response (Hue answers 413
+`evidence_too_large`) is read in parts with `getEnvironmentEvidencePart` and reassembled, up to
+Hue's 64 MiB bound on a World's start and end.
 A case without a world runs through `directTarget` instead, described in
 [Direct cases and files](#direct-cases-and-files).
 

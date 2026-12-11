@@ -4,12 +4,14 @@ import type { EvaluationClient } from "./client.js";
 import { json, uuid, valueBounds } from "./json.js";
 import {
   environmentJson,
+  evidenceWorldBounds,
   validateEvidenceArguments,
   validateEvidenceWorld,
 } from "./environment-json.js";
-import type { EnvironmentEvidence } from "./types.js";
+import type { EnvironmentEvidence, EnvironmentEvidenceSnapshot } from "./types.js";
 
-const maxBytes = 8 * 1024 * 1024;
+/** A World's start and end (`evidenceWorldBounds`) and up to 8 MiB of steps beside them. */
+const maxBytes = evidenceWorldBounds.bytes + 8 * 1024 * 1024;
 const hexDigest = /^[a-f0-9]{64}$/;
 export const MAX_ENVIRONMENT_STEPS = 500;
 
@@ -99,14 +101,67 @@ export function validateEnvironmentEvidence(evidence: EnvironmentEvidence): void
   if (evidence.steps.length && evidence.steps.at(-1)!.stateDigest !== evidence.stateDigest)
     throw new TypeError("Environment history does not end at the sealed state");
   if (Buffer.byteLength(JSON.stringify(evidence)) > maxBytes)
-    throw new RangeError("Environment evidence exceeds 8 MiB; no history was truncated");
+    throw new RangeError("Environment evidence exceeds its bound; no history was truncated");
+}
+
+/** The same snapshot from its parts: the header, then each state's records page by page. Every
+ * part must name the header's `stateDigest`, and each state must hold the records it counted. */
+async function readEvidenceInParts(
+  client: EvaluationClient,
+  executionId: string,
+): Promise<EnvironmentEvidenceSnapshot> {
+  const { records, ...header } = await readEvidence(() =>
+    client.getEnvironmentEvidencePart(executionId, "header"),
+  );
+  const states = {} as Pick<EnvironmentEvidenceSnapshot, "initialState" | "finalState">;
+  for (const part of ["initialState", "finalState"] as const) {
+    const collections: Record<string, Record<string, unknown>> = Object.create(null);
+    let after: number | undefined;
+    let count = 0;
+    for (;;) {
+      const page = await readEvidence(() =>
+        client.getEnvironmentEvidencePart(executionId, part, after),
+      );
+      if (page.stateDigest !== header.stateDigest || !Array.isArray(page.items))
+        throw new TypeError("Environment evidence parts disagree");
+      for (const name of page.collections) collections[name] ??= Object.create(null);
+      for (const item of page.items) {
+        const collection = collections[item.collection];
+        if (!collection || Object.hasOwn(collection, item.id))
+          throw new TypeError("Environment evidence parts disagree");
+        collection[item.id] = item.value;
+      }
+      count += page.items.length;
+      if (page.nextCursor === null) break;
+      if (!page.items.length || page.nextCursor !== (after ?? 0) + page.items.length)
+        throw new TypeError("Environment evidence parts repeated or skipped a cursor");
+      after = page.nextCursor;
+    }
+    if (count !== records[part]) throw new TypeError("Environment evidence parts are incomplete");
+    // Plain objects again, as a whole response parses to.
+    states[part] = JSON.parse(
+      JSON.stringify({ collections }),
+    ) as EnvironmentEvidenceSnapshot[typeof part];
+  }
+  return { ...header, ...states };
 }
 
 export async function loadEnvironmentEvidence(
   client: EvaluationClient,
   executionId: string,
 ): Promise<EnvironmentEvidence> {
-  const snapshot = await readEvidence(() => client.getEnvironmentEvidence(executionId));
+  const snapshot = await readEvidence(() => client.getEnvironmentEvidence(executionId)).catch(
+    (error: unknown) => {
+      // A World too large to travel in one response is read in parts.
+      if (
+        error instanceof HueApiError &&
+        error.status === 413 &&
+        error.diagnostic === "evidence_too_large"
+      )
+        return readEvidenceInParts(client, executionId);
+      throw error;
+    },
+  );
   if (snapshot.executionId !== executionId) throw new TypeError("Environment execution differs");
   if (
     !Number.isInteger(snapshot.stepCount) ||
@@ -131,7 +186,7 @@ export async function loadEnvironmentEvidence(
       if (step.ordinal !== evidence.steps.length || evidence.steps.length >= snapshot.stepCount)
         throw new TypeError("Environment history is incomplete or unordered");
       size += Buffer.byteLength(JSON.stringify(step));
-      if (size > maxBytes) throw new RangeError("Environment evidence exceeds 8 MiB");
+      if (size > maxBytes) throw new RangeError("Environment evidence exceeds its bound");
       evidence.steps.push(step);
     }
     if (page.nextCursor === null) break;

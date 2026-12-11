@@ -1132,6 +1132,39 @@ export interface EnvironmentEvidenceSnapshot extends EnvironmentCoverage {
   /** State at sealing. */
   finalState: JsonValue;
 }
+/** The evidence without its two states, read first when the World is read in parts. */
+export interface EnvironmentEvidencePartHeader
+  extends Omit<EnvironmentEvidenceSnapshot, "initialState" | "finalState"> {
+  /** How many records each state holds. */
+  records: {
+    /** Records in the state at the World's start. */
+    initialState: number;
+    /** Records in the state at sealing. */
+    finalState: number;
+  };
+}
+/** One page of a state's records, in collection and identity order. */
+export interface EnvironmentEvidenceStatePage {
+  /** The execution the evidence belongs to. */
+  executionId: string;
+  /** The evidence's state digest; every part names the same one. */
+  stateDigest: string;
+  /** Which state the page belongs to. */
+  part: "initialState" | "finalState";
+  /** Every collection of the state, empty ones included. */
+  collections: string[];
+  /** The page's records. */
+  items: {
+    /** The collection the record belongs to. */
+    collection: string;
+    /** The record's identity within its collection. */
+    id: string;
+    /** The record itself. */
+    value: Record<string, unknown>;
+  }[];
+  /** The cursor of the next page, or `null` after the last. */
+  nextCursor: number | null;
+}
 /** Sealed environment evidence with its full ordered journal. */
 export interface EnvironmentEvidence extends EnvironmentEvidenceSnapshot {
   /** Complete steps ordered by ordinal. */

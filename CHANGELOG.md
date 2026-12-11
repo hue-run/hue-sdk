@@ -8,6 +8,17 @@ refuses to publish a version without a matching entry below.
 
 ## @hue-run/sdk (TypeScript)
 
+### Unreleased
+
+#### Fixed
+
+- `runExperiment`, `hue eval` and `runLocalAgent` give local scorers the sealed environment
+  evidence of a World too large for one response: on Hue's 413 `evidence_too_large` they read it
+  in parts (`EvaluationClient.getEnvironmentEvidencePart`) and reassemble it, checking every part
+  names the same state digest and each state holds the records Hue counted. The local checks on
+  that evidence now follow Hue's own World bounds (64 MiB, 125,000 records, 256 KiB per record)
+  instead of 200 KB and 2,000 records.
+
 ### [0.32.1] - 2026-12-11
 
 #### Fixed

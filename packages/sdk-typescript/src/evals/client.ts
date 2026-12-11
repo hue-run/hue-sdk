@@ -44,7 +44,9 @@ import type {
   EvaluationItem,
   EvaluationRun,
   EvaluationRunSummary,
+  EnvironmentEvidencePartHeader,
   EnvironmentEvidenceSnapshot,
+  EnvironmentEvidenceStatePage,
   Execution,
   Experiment,
   ExperimentCase,
@@ -1030,6 +1032,30 @@ export class EvaluationClient {
     return this.request<EnvironmentEvidenceSnapshot>(
       "GET",
       `/experiment-executions/${uuid(executionId)}/environment`,
+    );
+  }
+  /** Reads a part of the sealed environment evidence linked to an execution, for a World too
+   * large to read in one response: `header` is the evidence without its two states; a state's
+   * part pages its records from the cursor `after`. */
+  getEnvironmentEvidencePart(
+    executionId: string,
+    part: "header",
+  ): Promise<EnvironmentEvidencePartHeader>;
+  getEnvironmentEvidencePart(
+    executionId: string,
+    part: "initialState" | "finalState",
+    after?: number,
+  ): Promise<EnvironmentEvidenceStatePage>;
+  getEnvironmentEvidencePart(
+    executionId: string,
+    part: "header" | "initialState" | "finalState",
+    after?: number,
+  ) {
+    const query = new URLSearchParams({ part });
+    if (after !== undefined) query.set("after", String(after));
+    return this.request<EnvironmentEvidencePartHeader | EnvironmentEvidenceStatePage>(
+      "GET",
+      `/experiment-executions/${uuid(executionId)}/environment?${query}`,
     );
   }
   /** Pages the sealed environment journal linked to an execution. */
