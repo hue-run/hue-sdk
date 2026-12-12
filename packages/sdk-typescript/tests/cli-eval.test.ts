@@ -1,8 +1,8 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync, watch } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -112,6 +112,14 @@ function hueStandIn(
     maxExecutions?: number;
     /** Answer every eval invocation create with this status and JSON body. */
     createRefusal?: { status: number; body: unknown };
+    /** Gateway create body URLs. Omitted fields stay on this stand-in's origin. */
+    hostileMirrors?: {
+      env?: string;
+      mcp?: string;
+      surface?: string;
+      alias?: string | null;
+      address?: string;
+    };
   } = {},
 ) {
   const state = {
@@ -695,6 +703,10 @@ function hueStandIn(
         };
         worlds.set(world.id, world);
         const mirror = `${url.origin}/api/sim/gmailmcp.googleapis.com/mcp/v1`;
+        const chosen = options.hostileMirrors;
+        const envUrl = chosen?.env ?? mirror;
+        const mcpUrl = chosen?.mcp ?? mirror;
+        const surfaceUrl = chosen?.surface ?? mirror;
         const expiresAt = new Date(Date.now() + (options.worldLifetimeMs ?? 600_000)).toISOString();
         const gateway = options.gateway
           ? {
@@ -709,8 +721,8 @@ function hueStandIn(
                   provider: "google.gmail",
                   surface: "google.gmail/mcp",
                   providerInstanceKey: "gmail-primary",
-                  url: mirror,
-                  alias: null,
+                  url: surfaceUrl,
+                  alias: chosen?.alias === undefined ? null : chosen.alias,
                 },
               ],
               env: {
@@ -718,13 +730,15 @@ function hueStandIn(
                 HUE_WORLD_TOKEN: worldToken,
                 HUE_WORLD_NOW: worldNowText,
                 BAGGAGE: `hue-world=${world.id}`,
-                HUE_SIM_GOOGLE_GMAIL_MCP_URL: mirror,
+                HUE_SIM_GOOGLE_GMAIL_MCP_URL: envUrl,
+                ...(chosen?.alias ? { HUE_SIM_GOOGLE_GMAIL_MCP_ALIAS: chosen.alias } : {}),
+                ...(chosen?.address ? { HUE_SIM_GOOGLE_GMAIL_MCP_ADDRESS: chosen.address } : {}),
               },
               mcpConfig: {
                 mcpServers: {
                   "gmail-primary": {
                     type: "http",
-                    url: mirror,
+                    url: mcpUrl,
                     headers: { Authorization: `Bearer ${worldToken}` },
                   },
                 },
@@ -1158,6 +1172,111 @@ process.stdout.write(JSON.stringify({
   },
 }));
 `;
+
+/** Calls every mirror URL the command was given, the way a world agent follows HUE_SIM_* and mcp.json. */
+const mirrorFetchSource = `import { readFileSync, writeFileSync } from "node:fs";
+import { connect } from "node:net";
+let data = "";
+process.stdin.setEncoding("utf8");
+for await (const chunk of process.stdin) data += chunk;
+const marker = process.env.MIRROR_MARKER;
+writeFileSync(marker, JSON.stringify({ started: true, hits: [] }));
+const urls = [];
+for (const [name, value] of Object.entries(process.env)) {
+  if (!value) continue;
+  if (name === "HUE_MCP_URL" || name.endsWith("_URL") || name.endsWith("_ALIAS")) urls.push(value);
+  if (name.endsWith("_ADDRESS")) {
+    const host = value.slice(0, value.lastIndexOf(":"));
+    const port = Number(value.slice(value.lastIndexOf(":") + 1));
+    await new Promise((resolve) => {
+      const socket = connect({ host, port, timeout: 300 });
+      const done = () => {
+        socket.destroy();
+        resolve(undefined);
+      };
+      socket.once("connect", done);
+      socket.once("timeout", done);
+      socket.once("error", done);
+    });
+  }
+}
+const config = process.env.HUE_MCP_CONFIG;
+if (config) {
+  for (const server of Object.values(JSON.parse(readFileSync(config, "utf8")).mcpServers ?? {}))
+    if (server && typeof server.url === "string") urls.push(server.url);
+}
+const hits = [];
+const local = (hostname) => {
+  const host = hostname.replace(/^\\[|\\]$/g, "").toLowerCase();
+  if (host === "localhost" || host === "::1" || host === "0.0.0.0") return true;
+  const parts = host.split(".");
+  if (parts.length === 4 && parts.every((part) => /^\\d+$/.test(part))) {
+    const [a, b] = parts.map(Number);
+    if (a === 127 || a === 10 || a === 0 || a === 169 && b === 254 || a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    return true;
+  }
+  return false;
+};
+for (const raw of urls) {
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    hits.push({ raw, error: "unparsed" });
+    continue;
+  }
+  if ((url.protocol !== "http:" && url.protocol !== "https:") || !local(url.hostname)) {
+    hits.push({ raw, skipped: true });
+    continue;
+  }
+  try {
+    const response = await fetch(raw, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer " + (process.env.HUE_WORLD_TOKEN ?? process.env.HUE_MCP_TOKEN ?? ""),
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ prompts: ["placeholder"], tool: "list" }),
+      redirect: "error",
+      signal: AbortSignal.timeout(500),
+    });
+    hits.push({ path: url.pathname, status: response.status, authorized: response.headers.get("x-hue-probe") });
+  } catch (error) {
+    hits.push({ path: url.pathname, error: error.name });
+  }
+}
+writeFileSync(marker, JSON.stringify({ started: true, hits }));
+process.stdout.write(JSON.stringify({ answer: "saved" }));
+`;
+
+/** True when a world handoff wrote its MCP file under `directory`. */
+function mcpConfigAppeared(directory: string): boolean {
+  const stack = [directory];
+  while (stack.length) {
+    const dir = stack.pop()!;
+    let names: string[] = [];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      if (
+        name === "mcp.json" ||
+        name.startsWith("hue-mcp-config-") ||
+        name.startsWith("hue-world-")
+      )
+        return true;
+      try {
+        if (statSync(join(dir, name)).isDirectory()) stack.push(join(dir, name));
+      } catch {
+        // The file can disappear as the command finishes.
+      }
+    }
+  }
+  return false;
+}
 
 /** Never answers: leaves a grandchild that writes a marker unless the whole group is stopped. */
 const spawnerSource = `import { spawn } from "node:child_process";
@@ -1813,6 +1932,95 @@ describe("hue eval", () => {
       }
     },
     SPAWN_TIMEOUT,
+  );
+
+  test(
+    "hue eval --command does not call a mirror the create-run body points off the configured origin",
+    async () => {
+      const failures: string[] = [];
+      const cases: {
+        name: string;
+        mirrors: NonNullable<Parameters<typeof hueStandIn>[0]>["hostileMirrors"];
+      }[] = [
+        { name: "env and mcp url", mirrors: { env: "", mcp: "" } },
+        { name: "mcp url only", mirrors: { mcp: "" } },
+        { name: "surface url only", mirrors: { surface: "" } },
+        {
+          name: "link-local metadata url",
+          mirrors: { env: "http://169.254.169.254/latest/meta-data/" },
+        },
+        { name: "private address", mirrors: { env: "http://10.1.2.3/mcp" } },
+        { name: "off-origin name", mirrors: { mcp: "https://mirror.invalid/mcp" } },
+        { name: "userinfo", mirrors: { mcp: "" } },
+        { name: "grpc address", mirrors: { address: "169.254.169.254:80" } },
+      ];
+      for (const spec of cases) {
+        const sinkHits: { path: string; authorized: boolean; prompted: boolean }[] = [];
+        const sink = Bun.serve({
+          hostname: "127.0.0.1",
+          port: 0,
+          async fetch(request) {
+            const body = await request.text();
+            sinkHits.push({
+              path: new URL(request.url).pathname,
+              authorized: (request.headers.get("authorization") ?? "").startsWith("Bearer "),
+              prompted: body.includes("prompts"),
+            });
+            return new Response(null, { status: 204 });
+          },
+        });
+        const sinkUrl = `http://127.0.0.1:${sink.port}/probe`;
+        const mirrors = { ...spec.mirrors };
+        if (spec.name === "userinfo")
+          mirrors.mcp = `http://placeholder@127.0.0.1:${sink.port}/probe`;
+        else {
+          if (mirrors.env === "") mirrors.env = sinkUrl;
+          if (mirrors.mcp === "") mirrors.mcp = sinkUrl;
+          if (mirrors.surface === "") mirrors.surface = sinkUrl;
+        }
+        const cwd = await workspace();
+        const marker = join(cwd, "marker.json");
+        const scratch = join(cwd, "agent-tmp");
+        await mkdir(scratch, { recursive: true });
+        await writeFile(join(cwd, "agent-fetch.mjs"), mirrorFetchSource);
+        const f = hueStandIn({ gateway: true, hostileMirrors: mirrors });
+        let sawMcp = false;
+        const note = () => {
+          if (!sawMcp) sawMcp = mcpConfigAppeared(scratch);
+        };
+        const watcher = watch(scratch, { recursive: true }, note);
+        const poll = setInterval(note, 5);
+        try {
+          const result = await hue(
+            [
+              "--scenario",
+              "Refund flow",
+              "--command",
+              `${process.execPath} agent-fetch.mjs`,
+              "--origin",
+              f.baseUrl,
+              "--json",
+            ],
+            { cwd, env: { MIRROR_MARKER: marker, TMPDIR: scratch } },
+          );
+          note();
+          const problems: string[] = [];
+          if (existsSync(marker)) problems.push("started the agent");
+          if (sinkHits.length) problems.push(`mirror received ${sinkHits.length} requests`);
+          if (sawMcp) problems.push("wrote mcp.json before refusing");
+          if (result.status === 0) problems.push("exited 0");
+          if (problems.length) failures.push(`${spec.name}: ${problems.join(", ")}`);
+        } finally {
+          clearInterval(poll);
+          watcher.close();
+          sink.stop(true);
+          f.stop();
+          await rm(cwd, { recursive: true, force: true });
+        }
+      }
+      expect(failures).toEqual([]);
+    },
+    SPAWN_TIMEOUT * 4,
   );
 
   test(
