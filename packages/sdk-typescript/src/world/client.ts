@@ -67,6 +67,49 @@ export class HueEnvironmentError extends Error {
   }
 }
 
+/** Names of the handoff's mirror URL (`URL`, `ALIAS`) and gRPC `host:port` (`ADDRESS`) carriers. */
+const MIRROR_URL_ENV = /^HUE_(?:SIM|WORLD)_[A-Z0-9_]+_(?:URL|ALIAS)$/;
+const MIRROR_ADDRESS_ENV = /^HUE_(?:SIM|WORLD)_[A-Z0-9_]+_ADDRESS$/;
+const GRPC_ADDRESS = /^(\[[0-9a-f:.]+\]|[a-z0-9.-]+):\d{1,5}$/i;
+/** A hint option value a client would read as a URL: a scheme, or a scheme-relative `//host`. */
+const URL_LIKE = /^\s*(?:[a-z][a-z0-9+.-]*:|[\\/]{2})/i;
+
+/** Throws unless every mirror a create response names is on `baseUrl`'s origin, and every gRPC
+ * address on its host: the world token and the agent's traffic go there, so a response must not
+ * point them at another host, a private or link-local address, or a URL carrying credentials. */
+function assertMirrorsOnOrigin(run: EnvironmentRun, baseUrl: string): void {
+  const { origin, hostname } = new URL(baseUrl);
+  // A prefix match rather than a parsed host, so no URL parser can read a different host.
+  const onOrigin = (value: unknown) =>
+    typeof value === "string" &&
+    value.slice(0, origin.length).toLowerCase() === origin &&
+    (value.length === origin.length || value[origin.length] === "/");
+  const urls: unknown[] = Object.values(run.mcpConfig?.mcpServers ?? {}).map(
+    (server) => server?.url,
+  );
+  for (const [name, value] of Object.entries(run.env ?? {})) {
+    if (MIRROR_URL_ENV.test(name)) urls.push(value);
+    else if (
+      MIRROR_ADDRESS_ENV.test(name) &&
+      GRPC_ADDRESS.exec(String(value))?.[1]?.toLowerCase() !== hostname
+    )
+      urls.push(undefined);
+  }
+  for (const surface of run.surfaces ?? []) {
+    urls.push(surface?.url);
+    if (surface?.alias != null) urls.push(surface.alias);
+    if (surface?.connection) {
+      urls.push(surface.connection.root?.url);
+      for (const hint of surface.connection.clients ?? [])
+        for (const option of hint?.options ?? [])
+          if (typeof option?.value === "string" && URL_LIKE.test(option.value))
+            urls.push(option.value);
+    }
+  }
+  if (!urls.every(onOrigin))
+    throw new HueEnvironmentError(undefined, undefined, "mirror_off_origin");
+}
+
 /** Starts one isolated instance from an immutable World version. */
 export interface CreateInstanceInput extends Omit<CreateRunInput, "environmentVersionId"> {
   /** Immutable World version to instantiate. */
@@ -426,7 +469,8 @@ export class WorldClient {
   getVersion(id: string) {
     return this.request<WorldVersion>("GET", `/environment-versions/${uuid(id)}`);
   }
-  /** Creates or recovers one fresh isolated world using a stable idempotency key. */
+  /** Creates or recovers one fresh isolated world using a stable idempotency key. Refuses a
+   * world whose mirrors are not on this client's origin. */
   createRun(
     input: CreateRunInput,
     options: {
@@ -468,7 +512,10 @@ export class WorldClient {
       },
       options,
       true,
-    );
+    ).then((run) => {
+      assertMirrorsOnOrigin(run, this.baseUrl);
+      return run;
+    });
   }
   /** Reads authoritative current or sealed world state. */
   async getRun(runId: string, options: { signal?: AbortSignal } = {}) {
