@@ -96,6 +96,61 @@ class WorldCreationError(HueEnvironmentError):
 
 
 _DIAGNOSTIC = re.compile(r"^[a-z_]{1,64}$")
+# Names of the handoff's mirror URL (``URL``, ``ALIAS``) and gRPC ``host:port`` (``ADDRESS``)
+# carriers.
+_MIRROR_URL_ENV = re.compile(r"^HUE_(?:SIM|WORLD)_[A-Z0-9_]+_(?:URL|ALIAS)$")
+_MIRROR_ADDRESS_ENV = re.compile(r"^HUE_(?:SIM|WORLD)_[A-Z0-9_]+_ADDRESS$")
+_GRPC_ADDRESS = re.compile(r"^(\[[0-9a-f:.]+\]|[a-z0-9.-]+):\d{1,5}$", re.IGNORECASE)
+# A hint option value a client would read as a URL: a scheme, or a scheme-relative ``//host``.
+_URL_LIKE = re.compile(r"^\s*(?:[a-z][a-z0-9+.-]*:|[\\/]{2})", re.IGNORECASE)
+
+
+def _assert_mirrors_on_origin(run: Any, base_url: str) -> None:
+    """Raise unless every mirror a create response names is on ``base_url``'s origin, and every
+    gRPC address on its host: the world token and the agent's traffic go there, so a response
+    must not point them at another host, a private or link-local address, or a URL carrying
+    credentials."""
+    base = urlsplit(base_url)
+    host = f"[{base.hostname}]" if ":" in (base.hostname or "") else (base.hostname or "")
+    default_port = 443 if base.scheme == "https" else 80
+    port = f":{base.port}" if base.port not in (None, default_port) else ""
+    origin = f"{base.scheme}://{host}{port}".lower()
+
+    # A prefix match rather than a parsed host, so no URL parser can read a different host.
+    def on_origin(value: object) -> bool:
+        return (
+            isinstance(value, str)
+            and value[: len(origin)].lower() == origin
+            and (len(value) == len(origin) or value[len(origin)] == "/")
+        )
+
+    run = run if isinstance(run, dict) else {}
+    urls: list[object] = [
+        server.get("url") if isinstance(server, dict) else None
+        for server in ((run.get("mcpConfig") or {}).get("mcpServers") or {}).values()
+    ]
+    for name, value in (run.get("env") or {}).items():
+        if _MIRROR_URL_ENV.match(name):
+            urls.append(value)
+        elif _MIRROR_ADDRESS_ENV.match(name):
+            match = _GRPC_ADDRESS.fullmatch(value) if isinstance(value, str) else None
+            if not match or match.group(1).lower() != host:
+                urls.append(None)
+    for surface in run.get("surfaces") or []:
+        surface = surface if isinstance(surface, dict) else {}
+        urls.append(surface.get("url"))
+        if surface.get("alias") is not None:
+            urls.append(surface["alias"])
+        connection = surface.get("connection")
+        if isinstance(connection, dict):
+            urls.append((connection.get("root") or {}).get("url"))
+            for hint in connection.get("clients") or []:
+                for option in (hint or {}).get("options") or []:
+                    value = (option or {}).get("value")
+                    if isinstance(value, str) and _URL_LIKE.match(value):
+                        urls.append(value)
+    if not all(on_origin(url) for url in urls):
+        raise WorldCreationError(diagnostic="mirror_off_origin")
 
 
 def _diagnostic(response: requests.Response) -> str | None:
@@ -599,7 +654,7 @@ class WorldClient:
         ):
             raise ValueError("agent_revision must be 1–256 characters.")
         try:
-            return self._request(
+            run = self._request(
                 "POST",
                 "/environment-runs",
                 {
@@ -620,6 +675,8 @@ class WorldClient:
             raise WorldCreationError(
                 error.status, error.retry_after, error.diagnostic, error.preparation
             ) from None
+        _assert_mirrors_on_origin(run, self.base_url)
+        return cast(EnvironmentRun, run)
 
     def get_run(self, run_id: str) -> RunState:
         run = self._request("GET", f"/environment-runs/{uuid(run_id)}")
