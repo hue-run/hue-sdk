@@ -1094,7 +1094,7 @@ export class EvaluationClient {
       false,
     );
     try {
-      return parsePrepareAttemptResultV2(response, request);
+      return parsePrepareAttemptResultV2(response, request, this.baseUrl);
     } catch {
       // A malformed success response may follow a committed decision. Never expose
       // credential-bearing response details or imply that replay is automatically safe.
@@ -1126,7 +1126,7 @@ export class EvaluationClient {
       { ...valueBounds, bytes: 128_000 },
     );
     try {
-      return parseRefreshedAttemptResultV2(response, source);
+      return parseRefreshedAttemptResultV2(response, source, this.baseUrl);
     } catch {
       throw new HueApiError();
     }
