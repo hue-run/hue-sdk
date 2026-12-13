@@ -10,7 +10,9 @@ An application creates a client with `createHue`, records spans and tools, and r
 - `ts-subagent` records `subagent()` as an `invoke_agent {name}` span (`gen_ai.agent.name`, `hue.agent.role` `subagent`) under the active tool span, or under `parentContext` from `extract()` in another process.
 - `ts-capture` honors `captureContent` and redaction before export.
 - `ts-http` records outbound HTTP identity and bounded text bodies by default from `createHue()`
-  and `createHueTransport()`, with explicit identity-only and disabled modes.
+  and `createHueTransport()`, with explicit identity-only and disabled modes. URI fields on span
+  events, span links and log records (`url.full`, `http.url`, `http.target`, `url.path`,
+  `url.query`) are sanitized in both content modes (`scrubUriAttributes`).
 - `ts-ack` reports accepted, rejected and failed records truthfully from the receiver's acknowledgement.
 - `ts-lifecycle` covers `flush`, `shutdown` and the fail-open `*Safe` variants.
   Tool, subagent, model and usage helpers isolate throwing metadata getters from application
