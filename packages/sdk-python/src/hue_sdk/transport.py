@@ -42,6 +42,7 @@ from ._blobs import (
     UploadGroup,
     Uploads,
     _blob_entry,
+    _no_auth,
     held_of,
     place_logs,
     place_spans,
@@ -200,6 +201,8 @@ class SafeSession(requests.Session):
         limits: AdvertisedLimits | None = None,
     ) -> None:
         super().__init__()
+        # Without an auth callback requests applies .netrc over the Authorization header.
+        self.auth = _no_auth
         self.signal = signal
         self._request_lock = Lock()
         self.placeholders = 0
