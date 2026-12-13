@@ -616,6 +616,7 @@ try {
   }
   await new Promise((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
   origin = `http://127.0.0.1:${server.address().port}`;
+  process.env.HUE_SETUP_TRUSTED_REGISTRY = origin;
   await mkdir(wrappers);
   const npmWrapper = join(wrappers, "npm");
   await writeFile(
