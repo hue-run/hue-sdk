@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod/v4";
+import { isLoopbackHost } from "../config.js";
 import type { CoverageGap } from "../world/types.js";
 import type { JsonValue, SimulationMcpCapability } from "./types.js";
 import { json, valueBounds } from "./json.js";
@@ -839,20 +840,22 @@ export const parityEvidenceV2: z.ZodType<ParityEvidenceV2> = z.strictObject({
   executionManifestDigest: sha256Digest,
   evidenceSource: z.literal("caller_supplied"),
 });
-function isSafeHttpsEndpoint(value: string): boolean {
-  if (!/^https:\/\//i.test(value) || /[\s\\?#]/u.test(value)) return false;
+function isSafeEndpoint(value: string): boolean {
+  const schemeLength = /^https:\/\//i.test(value) ? 8 : /^http:\/\//i.test(value) ? 7 : 0;
+  if (!schemeLength || /[\s\\?#]/u.test(value)) return false;
   for (const character of value) {
     const code = character.charCodeAt(0);
     if (code <= 31 || (code >= 127 && code <= 159)) return false;
   }
-  const afterScheme = value.slice(8);
+  const afterScheme = value.slice(schemeLength);
   const pathStart = afterScheme.indexOf("/");
   const authority = pathStart === -1 ? afterScheme : afterScheme.slice(0, pathStart);
   if (!authority || authority.includes("@")) return false;
   try {
     const parsed = new URL(value);
     return (
-      parsed.protocol === "https:" &&
+      (parsed.protocol === "https:" ||
+        (parsed.protocol === "http:" && isLoopbackHost(parsed.hostname))) &&
       !!parsed.hostname &&
       !parsed.username &&
       !parsed.password &&
@@ -863,7 +866,7 @@ function isSafeHttpsEndpoint(value: string): boolean {
     return false;
   }
 }
-const endpoint = z.string().refine(isSafeHttpsEndpoint);
+const endpoint = z.string().refine(isSafeEndpoint);
 const credentials = { endpoint, bearer: z.string().regex(/^[A-Za-z0-9_.-]{32,2048}$/) };
 const connectionSurfaceV2 = z.discriminatedUnion("surfaceKey", [
   mcpSurfaceV2.extend(credentials),
@@ -1159,6 +1162,19 @@ function requireFresh(bundle: AttemptConnectionBundleV2): AttemptConnectionBundl
   return bundle;
 }
 
+/** Refuses a bundle unless every surface endpoint is served from the configured Hue origin. */
+export function requireHueOriginV2(
+  bundle: AttemptConnectionBundleV2,
+  baseUrl: string,
+): AttemptConnectionBundleV2 {
+  const origin = new URL(baseUrl).origin;
+  for (const provider of bundle.providers)
+    for (const surface of provider.surfaces)
+      if (new URL(surface.endpoint).origin !== origin)
+        throw new TypeError("Attempt connection endpoint is not on the Hue origin");
+  return bundle;
+}
+
 export function validateAttemptConnectionBundleV2(
   value: unknown,
   options: { requireFresh?: boolean } = {},
@@ -1177,6 +1193,7 @@ function selectedProviders(bundle: AttemptConnectionBundleV2) {
 export function parsePrepareAttemptResultV2(
   value: unknown,
   expected: PrepareAttemptInputV2,
+  baseUrl: string,
 ): PrepareAttemptResultV2 {
   if (
     value &&
@@ -1231,7 +1248,7 @@ export function parsePrepareAttemptResultV2(
     .parse(value);
   if (result.preflightReport.status !== "ready")
     throw new TypeError("Invalid attempt preflight result");
-  const bundle = requireFresh(result.bundle);
+  const bundle = requireHueOriginV2(requireFresh(result.bundle), baseUrl);
   if (
     bundle.executionId !== expected.executionId ||
     bundle.environmentRunId !== expected.environmentRunId ||
@@ -1261,6 +1278,7 @@ function stableBundleEvidence(bundle: AttemptConnectionBundleV2) {
 export function parseRefreshedAttemptResultV2(
   value: unknown,
   previous: AttemptConnectionBundleV2,
+  baseUrl: string,
 ): RefreshAttemptResultV2 {
   const trustedPrevious = attemptConnectionBundleV2.parse(previous);
   const result = z
@@ -1270,7 +1288,7 @@ export function parseRefreshedAttemptResultV2(
       bundle: attemptConnectionBundleV2,
     })
     .parse(value);
-  const bundle = requireFresh(result.bundle);
+  const bundle = requireHueOriginV2(requireFresh(result.bundle), baseUrl);
   if (
     result.preflightReport.status !== "ready" ||
     bundle.credentialGeneration !== trustedPrevious.credentialGeneration + 1 ||
