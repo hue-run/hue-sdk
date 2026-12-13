@@ -251,6 +251,7 @@ describe("supported application matrix", () => {
         command: "npm",
         args: [
           "install",
+          "--package-lock-only",
           "--save-exact",
           "--ignore-scripts",
           "--no-audit",
@@ -259,6 +260,10 @@ describe("supported application matrix", () => {
           "@opentelemetry/api@1.9.1",
           "@opentelemetry/context-async-hooks@2.11.0",
         ],
+      }),
+      expect.objectContaining({
+        command: "npm",
+        args: ["ci", "--ignore-scripts", "--no-audit", "--no-fund"],
       }),
     ]);
     expect(await installSetupRuntime(project, plan, async () => {})).toBe(true);
@@ -276,7 +281,7 @@ describe("supported application matrix", () => {
     await import("node:fs/promises").then(({ unlink }) =>
       unlink(join(bunRoot, "package-lock.json")),
     );
-    await writeFile(join(bunRoot, "bun.lock"), "synthetic\n");
+    await writeFile(join(bunRoot, "bun.lock"), "{}\n");
     const bunManifestPath = join(bunRoot, "package.json");
     const bunManifest = JSON.parse(await readFile(bunManifestPath, "utf8"));
     delete bunManifest.dependencies["@hue-run/sdk"];
@@ -297,6 +302,7 @@ describe("supported application matrix", () => {
         "--config=/dev/null",
         "add",
         "--exact",
+        "--force",
         "--ignore-scripts",
         "@hue-run/sdk@0.5.1",
         "@opentelemetry/api@1.9.1",
@@ -324,7 +330,14 @@ describe("supported application matrix", () => {
     });
     expect(uvCommand).toMatchObject({
       command: "uv",
-      args: ["sync", "--locked", "--no-build", "--no-install-project", "--no-default-groups"],
+      args: [
+        "sync",
+        "--locked",
+        "--reinstall",
+        "--no-build",
+        "--no-install-project",
+        "--no-default-groups",
+      ],
     });
   });
 
