@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit, urlunsplit
 
 import requests
 import urllib3
@@ -186,8 +186,14 @@ def _route(
     return f"/traces/{trace_id.lower()}/blobs/{digest}{query}", digest
 
 
-def _link(value: object) -> str | None:
-    """A download link Hue issued: HTTPS, or HTTP to loopback, without credentials or a fragment."""
+def _origin_of(url: SplitResult) -> tuple[str, str | None, int | None]:
+    return url.scheme, url.hostname, url.port or {"https": 443, "http": 80}.get(url.scheme)
+
+
+def _link(value: object, base_url: str) -> str | None:
+    """A download link Hue issued on its own origin, ``base_url``: HTTPS, or HTTP to loopback,
+    without credentials or a fragment. The link is rebuilt on ``base_url``, so the request goes
+    to the configured origin however another URL parser would read the link's host."""
     if (
         not isinstance(value, str)
         or len(value) > 8192
@@ -200,9 +206,11 @@ def _link(value: object) -> str | None:
         allowed = url.scheme == "https" or (url.scheme == "http" and loopback)
         if not url.hostname or not allowed or url.username or url.password or url.fragment:
             return None
+        if _origin_of(url) != _origin_of(urlsplit(base_url)):
+            return None
     except ValueError:
         return None
-    return value
+    return base_url.rstrip("/") + urlunsplit(("", "", url.path, url.query, ""))
 
 
 def _retry_after(response: requests.Response) -> int | None:
@@ -246,9 +254,9 @@ class _Grant:
     file_name: str | None
 
 
-def _grant(answer: Any, sha256: str) -> _Grant:
+def _grant(answer: Any, sha256: str, base_url: str) -> _Grant:
     fields = answer if isinstance(answer, dict) else None
-    url = _link(fields.get("url")) if fields else None
+    url = _link(fields.get("url"), base_url) if fields else None
     size = fields.get("size") if fields else None
     if (
         fields is None
@@ -434,7 +442,7 @@ class MediaClient:
                     elif not 200 <= status < 300:
                         raise MediaFetchError("failed", status)
                     else:
-                        return _grant(_answer(response), sha256)
+                        return _grant(_answer(response), sha256, self._base_url)
             except requests.RequestException:
                 if attempt > 0:
                     raise MediaFetchError("failed") from None
