@@ -314,14 +314,14 @@ export async function collectDirectOutputs(
     manifest && typeof manifest === "object" && !Array.isArray(manifest)
       ? manifest.primary
       : undefined;
-  const declaredOutput =
+  let output =
     manifest && typeof manifest === "object" && !Array.isArray(manifest)
       ? manifest.output
       : undefined;
-  let output: JsonValue | undefined =
-    declaredOutput ??
-    parseHelper(top("result.json"), await readHelper(top("result.json"))) ??
-    parseHelper(top("output.json"), await readHelper(top("output.json")));
+  if (output === undefined)
+    output = parseHelper(top("result.json"), await readHelper(top("result.json")));
+  if (output === undefined)
+    output = parseHelper(top("output.json"), await readHelper(top("output.json")));
   if (output === undefined)
     for (const name of SUMMARY_FILES) {
       const text = await readHelper(top(name));

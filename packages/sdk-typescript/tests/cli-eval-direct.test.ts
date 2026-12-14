@@ -2130,6 +2130,63 @@ describe("hue eval command workers", () => {
 });
 
 describe("hue eval on a document eval set", () => {
+  test.each([
+    {
+      source: "result.json: null",
+      helpers: { "result.json": null, "output.json": "file fallback" },
+      expected: null,
+    },
+    {
+      source: 'manifest.json: {"output": null}',
+      helpers: { "manifest.json": { output: null }, "result.json": "result fallback" },
+      expected: null,
+    },
+    {
+      source: "result.json: false",
+      helpers: { "result.json": false, "output.json": "file fallback" },
+      expected: false,
+    },
+    { source: "stdout: null", helpers: {}, expected: null },
+  ])(
+    "preserves $source as the direct output",
+    async ({ source, helpers, expected }) => {
+      const cwd = await mkdtemp(join(tmpdir(), "hue-eval-direct-"));
+      const standIn = documentStandIn();
+      try {
+        const stdout = source === "stdout: null" ? "null" : '"stdout fallback"';
+        await writeFile(
+          join(cwd, "agent.mjs"),
+          `import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+for (const [name, value] of Object.entries(${JSON.stringify(helpers)})) {
+  writeFileSync(join(process.env.HUE_CASE_OUTPUT_DIR, name), JSON.stringify(value));
+}
+process.stdout.write(${JSON.stringify(stdout)});
+`,
+        );
+        const run = await hue(
+          [
+            "--set",
+            standIn.dataset.id,
+            "--scorer",
+            "gia-d1-citation",
+            "--command",
+            `${process.execPath} "${join(cwd, "agent.mjs")}"`,
+            "--wait",
+            "5",
+          ],
+          { cwd, env: { HUE_BASE_URL: standIn.baseUrl }, installed: true },
+        );
+        expect(run.status, run.stderr).toBe(0);
+        expect(standIn.calls.completions[0]?.output).toBe(expected);
+      } finally {
+        standIn.stop();
+        await rm(cwd, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
+
   test("file adapters receive case identity but not grader metadata", async () => {
     const standIn = documentStandIn();
     const cwd = await mkdtemp(join(tmpdir(), "hue-eval-direct-adapter-"));
