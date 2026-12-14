@@ -8,6 +8,13 @@ refuses to publish a version without a matching entry below.
 
 ## @hue-run/sdk (TypeScript)
 
+### Unreleased
+
+#### Fixed
+
+- `hue eval` preserves explicit JSON `null` from `manifest.json`'s `output` field or `result.json`
+  instead of falling back to lower-priority helper files or stdout.
+
 ### [0.32.2] - 2026-12-11
 
 #### Changed
