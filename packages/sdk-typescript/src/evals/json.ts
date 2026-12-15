@@ -117,8 +117,7 @@ function readJson(value: unknown, bounds: JsonBounds, write?: (chunk: string) =>
           const length = item.length;
           for (let index = 0; index < length; index++) {
             if (index > 0) write(",");
-            if (index in item) visit(item[index], depth + 1);
-            else write("null");
+            visit(item[index], depth + 1);
           }
           write("]");
           return null;

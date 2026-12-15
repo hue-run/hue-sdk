@@ -669,9 +669,12 @@ describe("one-shot simulation workflow", () => {
     }
   });
 
-  test.each(["rév", null])(
-    "preserves canonical repository attempt and dataset digests (%s)",
-    async (revision) => {
+  test.each([
+    { name: "with a Unicode agent revision", revision: "rév" },
+    { name: "without an agent revision and with array-index boundary keys", revision: null },
+  ])(
+    "preserves canonical repository attempt and frozen dataset version digests $name",
+    async ({ revision }) => {
       const fixture = harness({
         evidenceFailures: 0,
         loseCompletionAcknowledgement: false,
