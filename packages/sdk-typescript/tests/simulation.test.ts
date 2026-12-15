@@ -31,6 +31,8 @@ import {
   type SimulationProgress,
   TargetCancelledError,
 } from "../src/evals.js";
+import { digest } from "../src/evals/json.js";
+import { normalizeScorerDefinitionForPublication } from "../src/evals/scorer-publication.js";
 
 const project = {
   id: randomUUID(),
@@ -636,6 +638,142 @@ function harness(
 }
 
 describe("one-shot simulation workflow", () => {
+  test.each([
+    { count: 9, size: 950_000 },
+    { count: 8, size: 1_048_400 },
+  ])("runs a large repository suite ($count x $size bytes)", async ({ count, size }) => {
+    const fixture = harness({
+      evidenceFailures: 0,
+      loseCompletionAcknowledgement: false,
+      loseSealAcknowledgement: false,
+    });
+    const directory = await mkdtemp(join(tmpdir(), "hue-simulation-large-suite-"));
+    try {
+      await runSimulation({
+        ...fixture,
+        checkpointDirectory: directory,
+        definition: {
+          ...scenario,
+          cases: Array.from({ length: count }, (_, index) => ({
+            externalKey: `case-${index}`,
+            inputs: "a".repeat(size),
+            expected: "saved",
+          })),
+        },
+        persistResultContent: false,
+        traceEvidence: { mode: "required" },
+      });
+      expect(fixture.targetCalls()).toBe(count);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  test("preserves canonical repository attempt and dataset digests", async () => {
+    const fixture = harness({
+      evidenceFailures: 0,
+      loseCompletionAcknowledgement: false,
+      loseSealAcknowledgement: false,
+    });
+    const directory = await mkdtemp(join(tmpdir(), "hue-simulation-digest-parity-"));
+    const environmentVersionId = "00000000-0000-4000-8000-000000000001";
+    const publishVersion = fixture.environmentClient.publishVersion;
+    fixture.environmentClient.publishVersion = async (...args) => {
+      const version = await publishVersion(...args);
+      version.id = environmentVersionId;
+      return version;
+    };
+    const cases = [
+      { externalKey: "é", inputs: { b: [], "10": -0, "2": 1.5, "01": "🦉\n\t" } },
+      { externalKey: "z", inputs: [null, { z: '\\"', a: true }], expected: null, metadata: {} },
+    ] satisfies Extract<
+      Parameters<typeof runSimulation>[0]["definition"],
+      { kind: "repository" }
+    >["cases"];
+    const definition = { ...scenario, cases };
+    const environment = scenario.environment.definition;
+    const identity = {
+      ...definition,
+      description: "",
+      config: {},
+      environment: {
+        ...scenario.environment,
+        definition: {
+          ...environment,
+          determinism: { clock: { startNs: "0", stepAdvanceNs: "1000000" } },
+          actions: environment.actions.map((action) => ({
+            ...action,
+            params: [],
+            semantics: {
+              ...action.semantics,
+              config: { ...action.semantics.config, guards: [], notFoundError: "not_found" },
+            },
+            observation: { projection: "identity" },
+          })),
+          provenance: { kind: "handwritten" },
+          metadata: {},
+        },
+      },
+      scorers: [
+        {
+          name: "Exact",
+          slug: "exact",
+          definition: normalizeScorerDefinitionForPublication(builtins.exactMatch()),
+        },
+      ],
+    };
+    const datasetDigest = digest(
+      [cases[1]!, cases[0]!].map((item) => ({
+        externalKey: item.externalKey,
+        inputs: item.inputs,
+        expected: null,
+        hasExpected: Object.hasOwn(item, "expected"),
+        metadata: {},
+        sourceTraceId: null,
+        sourceTraceRevision: null,
+        environmentVersionId,
+      })),
+    );
+    const createDataset = fixture.client.createDataset;
+    const addCase = fixture.client.addCase;
+    fixture.client.createDataset = async (input) => {
+      const dataset = await createDataset(input);
+      await fixture.client.freezeDatasetVersion(dataset.versions[0]!.id);
+      dataset.versions[0]!.contentDigest = datasetDigest;
+      for (const item of cases)
+        await addCase(dataset.versions[0]!.id, {
+          ...item,
+          environmentVersionId,
+          expectedRevision: 0,
+        });
+      return dataset;
+    };
+    fixture.client.addCase = async () => {
+      throw new Error("Expected to reuse the dataset version with the legacy digest");
+    };
+    try {
+      await runSimulation({
+        ...fixture,
+        checkpointDirectory: directory,
+        definition,
+        agentRevision: "rév",
+        persistResultContent: false,
+        traceEvidence: { mode: "required" },
+      });
+      const attempt = JSON.parse(await readFile(join(directory, "active-attempt.json"), "utf8"));
+      expect(attempt.value.scenarioDigest).toBe(
+        digest({ definition: identity, agentRevision: "rév" }),
+      );
+      expect([attempt.value.scenarioDigest, datasetDigest]).toEqual([
+        "af2fd1071570db35754deed3bc562eae07fa90a47edf75fd30459501fe344cbd",
+        "537054a9ac3608df1586b4d615d7af61107164a3ebe1946865cddf5701233e5e",
+      ]);
+      expect(fixture.targetCalls()).toBe(cases.length);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   test("rejects malformed server experiment ids before creating a run checkpoint", async () => {
     for (const id of ["", ".", "..", "../escape", null, 42]) {
       const fixture = harness({
