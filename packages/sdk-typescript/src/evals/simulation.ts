@@ -11,7 +11,7 @@ import type {
 import { HueApiError, type EvaluationClient } from "./client.js";
 import { CheckpointStore, checkpointPath, checkpointSegment } from "./checkpoint.js";
 import { MAX_ENVIRONMENT_STEPS } from "./environment-evidence.js";
-import { aggregateBounds, caseValueBounds, digest, json } from "./json.js";
+import { aggregateBounds, aggregateDigest, caseValueBounds, digest, json } from "./json.js";
 import { normalizeScorerDefinitionForPublication } from "./scorer-publication.js";
 import type {
   ActualAgentManifestInputV2,
@@ -349,7 +349,7 @@ function normalizedEnvironmentDefinition(definition: PublishableEnvironmentDefin
  */
 export type SimulationScenario = SimulationDefinition;
 
-function definitionIdentity(definition: SimulationDefinition): JsonValue {
+function definitionIdentity(definition: SimulationDefinition) {
   if (definition.kind === "experiment") return definition;
   // The display name is cosmetic; the pins and configuration define the immutable selection.
   if (definition.kind === "pins")
@@ -363,27 +363,24 @@ function definitionIdentity(definition: SimulationDefinition): JsonValue {
         ? { repetitions: definition.repetitions }
         : {}),
     });
-  return json(
-    {
-      kind: definition.kind,
-      name: definition.name,
-      slug: definition.slug,
-      description: definition.description ?? "",
-      environment: {
-        ...definition.environment,
-        definition: normalizedEnvironmentDefinition(definition.environment.definition),
-      },
-      cases: definition.cases,
-      scorers: definition.scorers.map(({ scorer, ...identity }) => ({
-        ...identity,
-        definition: normalizeScorerDefinitionForPublication(
-          "definition" in scorer ? scorer.definition : scorer,
-        ),
-      })),
-      config: definition.config ?? {},
+  return {
+    kind: definition.kind,
+    name: definition.name,
+    slug: definition.slug,
+    description: definition.description ?? "",
+    environment: {
+      ...definition.environment,
+      definition: normalizedEnvironmentDefinition(definition.environment.definition),
     },
-    aggregateBounds(8 * 1024 * 1024),
-  );
+    cases: definition.cases,
+    scorers: definition.scorers.map(({ scorer, ...identity }) => ({
+      ...identity,
+      definition: normalizeScorerDefinitionForPublication(
+        "definition" in scorer ? scorer.definition : scorer,
+      ),
+    })),
+    config: definition.config ?? {},
+  };
 }
 
 async function findBySlug<T extends { id: string; slug: string }>(
@@ -571,7 +568,7 @@ async function resolveDataset(
   const ordered = [...cases].sort((a, b) =>
     Buffer.compare(Buffer.from(a.externalKey), Buffer.from(b.externalKey)),
   );
-  const wantedDigest = digest(ordered.map(caseDigestValue));
+  const wantedDigest = aggregateDigest(ordered.map(caseDigestValue));
   let identity = await findBySlug(
     (after) => client.listDatasets({ after, limit: 100, includeArchived: true }),
     scenario.slug,
@@ -827,17 +824,18 @@ export async function runSimulation(options: RunSimulationOptions): Promise<Simu
     // finish the remaining cases under a different revision than the completed ones. A
     // checkpoint written before revisions were tracked carries the definition digest alone and
     // still matches its definition.
-    const scenarioDigest = digest({
-      definition: definitionIdentity(definition),
+    const identity = definitionIdentity(definition);
+    const identityDigest = definition.kind === "repository" ? aggregateDigest : digest;
+    const scenarioDigest = identityDigest({
+      definition: identity,
       agentRevision: options.agentRevision ?? null,
     });
     let attempt = await store.read<Attempt>("active-attempt");
-    const previousDigest = digest(definitionIdentity(definition));
     if (
       attempt &&
       attempt.stage !== "completed" &&
       attempt.scenarioDigest !== scenarioDigest &&
-      attempt.scenarioDigest !== previousDigest
+      attempt.scenarioDigest !== identityDigest(identity)
     )
       throw new Error(
         "Recover the unfinished simulation before running a changed scenario or agent revision: run the unchanged one again to finish it, or use another checkpoint directory",

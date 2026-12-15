@@ -32,6 +32,21 @@ class PastByteBound extends Error {}
 /** Reject lossy JSON serialization before creating requests/checkpoints. */
 export function json(value: unknown, requested: JsonBounds | number = valueBounds): JsonValue {
   const bounds = typeof requested === "number" ? { ...valueBounds, bytes: requested } : requested;
+  return readJson(value, bounds);
+}
+
+// JSON.stringify enumerates array-index keys first, even after lexicographic insertion.
+function canonicalKeyOrder(a: string, b: string): number {
+  const index = (key: string) => {
+    const number = Number(key) >>> 0;
+    return number !== 0xffff_ffff && String(number) === key ? number : Infinity;
+  };
+  const first = index(a);
+  const second = index(b);
+  return first === second ? (a < b ? -1 : a > b ? 1 : 0) : first - second;
+}
+
+function readJson(value: unknown, bounds: JsonBounds, write?: (chunk: string) => void): JsonValue {
   const ancestors = new Set<object>();
   let nodes = 0;
   // The UTF-8 length of the JSON text, counted as the value is read, so a value too long to
@@ -64,17 +79,22 @@ export function json(value: unknown, requested: JsonBounds | number = valueBound
   const chargeText = (text: string) => {
     if (checking) return;
     if (text.length + 2 > bounds.bytes - bytes) throw new PastByteBound();
-    charge(Buffer.byteLength(JSON.stringify(text)));
+    const encoded = JSON.stringify(text);
+    if (write) write(encoded);
+    else charge(Buffer.byteLength(encoded));
   };
   const visit = (item: unknown, depth: number): JsonValue => {
     if (++nodes > bounds.nodes || depth > bounds.depth)
       throw new RangeError("JSON exceeds depth/node limits");
     if (item === null || typeof item === "boolean") {
-      charge(item === false ? 5 : 4);
+      if (write) write(JSON.stringify(item));
+      else charge(item === false ? 5 : 4);
       return item;
     }
     if (typeof item === "number" && Number.isFinite(item)) {
-      charge(JSON.stringify(item).length);
+      const encoded = JSON.stringify(item);
+      if (write) write(encoded);
+      else charge(encoded.length);
       return item;
     }
     if (typeof item === "string" && text(item)) {
@@ -92,6 +112,17 @@ export function json(value: unknown, requested: JsonBounds | number = valueBound
           throw new RangeError("JSON exceeds depth/node limits");
         if (Object.keys(item).length !== item.length)
           throw new TypeError("Sparse/extended arrays are not JSON");
+        if (write) {
+          write("[");
+          const length = item.length;
+          for (let index = 0; index < length; index++) {
+            if (index > 0) write(",");
+            if (index in item) visit(item[index], depth + 1);
+            else write("null");
+          }
+          write("]");
+          return null;
+        }
         charge(item.length ? item.length + 1 : 2);
         return item.map((entry) => visit(entry, depth + 1));
       }
@@ -99,13 +130,16 @@ export function json(value: unknown, requested: JsonBounds | number = valueBound
         throw new TypeError("JSON objects must be plain objects");
       if (Object.getOwnPropertySymbols(item).length)
         throw new TypeError("JSON cannot contain symbol properties");
-      const result: Record<string, JsonValue> = Object.create(null);
+      const result: Record<string, JsonValue> | null = write ? null : Object.create(null);
       // Each member is a value: an object with more than the values left is refused before its
       // keys are sorted.
       const keys = Object.keys(item);
       if (keys.length > bounds.nodes - nodes)
         throw new RangeError("JSON exceeds depth/node limits");
-      if (!checking) {
+      if (write) {
+        keys.sort(canonicalKeyOrder);
+        write("{");
+      } else if (!checking) {
         // Keys whose JSON text alone (at least their code points, two quotes and a colon each)
         // needs more bytes than are left pass the byte bound before they are sorted, as in the
         // Python SDK, so both read such an object the same way. A key has at least half its
@@ -119,22 +153,27 @@ export function json(value: unknown, requested: JsonBounds | number = valueBound
         }
         keys.sort();
       }
-      charge(keys.length ? keys.length + 1 : 2);
-      for (const key of keys) {
+      if (!write) charge(keys.length ? keys.length + 1 : 2);
+      for (const [index, key] of keys.entries()) {
         if (!text(key))
           throw new TypeError("Expected finite JSON without cycles or invalid Unicode");
+        if (write && index > 0) write(",");
         chargeText(key);
-        charge(1);
+        if (write) write(":");
+        else charge(1);
         const descriptor = Object.getOwnPropertyDescriptor(item, key)!;
         if (!("value" in descriptor)) throw new TypeError("JSON cannot contain accessors");
-        result[key] = visit(descriptor.value, depth + 1);
+        const value = visit(descriptor.value, depth + 1);
+        if (result) result[key] = value;
       }
+      if (write) write("}");
       return result;
     } finally {
       // Repeated siblings serialize independently; only an active ancestor is a cycle.
       ancestors.delete(item);
     }
   };
+  if (write) return visit(value, 0);
   try {
     const result = visit(value, 0);
     if (Buffer.byteLength(JSON.stringify(result)) > bounds.bytes)
@@ -156,6 +195,14 @@ export function digest(value: unknown): string {
   return createHash("sha256")
     .update(JSON.stringify(json(value, aggregateBounds(8 * 1024 * 1024))))
     .digest("hex");
+}
+/** Hash canonical JSON without buffering its serialization or limiting the aggregate bytes. */
+export function aggregateDigest(value: unknown): string {
+  const hash = createHash("sha256");
+  readJson(value, { ...aggregateBounds(8 * 1024 * 1024), bytes: Infinity }, (chunk) =>
+    hash.update(chunk),
+  );
+  return hash.digest("hex");
 }
 /** SHA-256 hex digest of scorer source, as declared in a `local_code` definition. */
 export function sourceDigest(source: string | Uint8Array): string {
