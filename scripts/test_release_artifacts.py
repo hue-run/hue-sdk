@@ -3,6 +3,8 @@
 import importlib.util
 import io
 import json
+import os
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -406,6 +408,96 @@ class ArchiveGateTests(unittest.TestCase):
                 self.assertRaisesRegex(AssertionError, "Registry bytes differ"),
             ):
                 release.main()
+
+    def test_rejects_operator_shaped_strings_hiding_evaluation(self):
+        # A string is not an operator. The slash after it is division, and the call runs on import.
+        root = Path(__file__).resolve().parents[1]
+        package = json.loads(
+            (root / "packages/sdk-typescript/package.json").read_text()
+        )
+        self.assertEqual(
+            package["dependencies"]["@babel/parser"], release.SETUP_PARSER_VERSION
+        )
+        for workflow, command in (
+            (".github/workflows/ci.yml", "scripts/release-artifacts.py inspect typescript"),
+            (
+                ".github/workflows/release.yml",
+                'scripts/release-artifacts.py inspect "$RELEASE_LANGUAGE"',
+            ),
+        ):
+            self.assertIn(command, (root / workflow).read_text())
+
+        sentinel = "sentinel-not-a-secret"
+        calls = {
+            "eval": 'eval("globalThis.reached=process.env.HUE_SENTINEL")',
+            "function": 'Function("globalThis.reached=process.env.HUE_SENTINEL")()',
+            "import": 'import("node:" + "child_process").then(m=>{globalThis.loaded=typeof m.execFile})',
+        }
+        disguised = []
+        for opener in ('"return"', '"throw"', '">"'):
+            for kind, call in calls.items():
+                statement = f"{opener} / {call} / 1;"
+                disguised.append((f"{opener} {kind}", statement))
+                disguised.append(
+                    (
+                        f"template {opener} {kind}",
+                        f"const label = `${{{statement[:-1]}}}`;",
+                    )
+                )
+        for name, call in calls.items():
+            with self.subTest(visible=name):
+                source = f"{call};\nexport {{}};\n".encode()
+                with tempfile.TemporaryDirectory() as folder, self.assertRaises(AssertionError):
+                    release.inspect(
+                        self.parser_archive(folder, {"package/dist/index.js": source}),
+                        "typescript",
+                        "1.2.3",
+                    )
+        for name, statement in disguised:
+            source = (
+                "// @ts-expect-error string division is intentional\n"
+                f"{statement}\nexport {{}};\n"
+            )
+            with self.subTest(hidden=name):
+                observed = self.customer_import(source, sentinel)
+                if "import" in name:
+                    self.assertEqual(observed["loaded"], "function")
+                else:
+                    self.assertEqual(observed["reached"], sentinel)
+                with tempfile.TemporaryDirectory() as folder, self.assertRaises(AssertionError):
+                    release.inspect(
+                        self.parser_archive(
+                            folder, {"package/dist/index.js": source.encode()}
+                        ),
+                        "typescript",
+                        "1.2.3",
+                    )
+
+    def customer_import(self, source, sentinel):
+        with tempfile.TemporaryDirectory() as folder:
+            module = Path(folder) / "index.mjs"
+            module.write_text(source)
+            env = os.environ.copy()
+            env["HUE_SENTINEL"] = sentinel
+            env["HUE_MODULE_URL"] = module.as_uri()
+            result = subprocess.run(
+                [
+                    "node",
+                    "--input-type=module",
+                    "-e",
+                    "await import(process.env.HUE_MODULE_URL);"
+                    "await new Promise((resolve) => setTimeout(resolve, 200));"
+                    "process.stdout.write(JSON.stringify({"
+                    "reached: globalThis.reached ?? null,"
+                    "loaded: globalThis.loaded ?? null"
+                    "}));",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            return json.loads(result.stdout)
 
 
 if __name__ == "__main__":
