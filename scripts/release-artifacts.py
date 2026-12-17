@@ -20,6 +20,25 @@ SETUP_PARSER_VERSION = "7.29.9"
 SETUP_PARSER_MODULE = "package/dist/setup/source.js"
 # Evaluation entry points use Zod for contracts and Ajv for schema scoring.
 EVAL_DEPENDENCIES = {"ajv", "zod"}
+# Keywords after which a slash starts a regexp, never division.
+EXPRESSION_KEYWORDS = {
+    "await",
+    "case",
+    "delete",
+    "do",
+    "else",
+    "extends",
+    "in",
+    "instanceof",
+    "new",
+    "of",
+    "return",
+    "throw",
+    "typeof",
+    "void",
+    "yield",
+}
+CONTROL_KEYWORDS = {"for", "if", "while", "with"}
 
 
 def javascript_tokens(source: str) -> list[tuple[str, str]]:
@@ -30,8 +49,20 @@ def javascript_tokens(source: str) -> list[tuple[str, str]]:
     inspected as code. Unsupported lexical forms require explicit review.
     """
     tokens: list[tuple[str, str]] = []
+    # Indexes of `)` tokens that close an if/while/for/with head; a slash after
+    # one starts a regexp statement, not division.
+    control_closes: set[int] = set()
+    parens: list[bool] = []
     index = source.find("\n") + 1 if source.startswith("#!") else 0
     assert not source.startswith("#!") or index > 0, "Unterminated JavaScript shebang"
+
+    def keyword(position, names):
+        return (
+            position >= 0
+            and tokens[position][0] == "word"
+            and tokens[position][1] in names
+            and (position == 0 or tokens[position - 1] != ("punct", "."))
+        )
 
     def scan(stop_at_brace=False):
         nonlocal index
@@ -71,32 +102,30 @@ def javascript_tokens(source: str) -> list[tuple[str, str]]:
                 tokens.append(("template", "`"))
             elif char == "/":
                 previous = tokens[-1] if tokens else None
+                last = len(tokens) - 1
                 # Numeric division can follow an identifier, number or grouped
-                # expression. Other ambiguous slash syntax is not accepted.
+                # expression. Decide by token kind: a string holding "return" is
+                # still a string. Other ambiguous slash syntax is not accepted.
                 if (
                     previous
-                    and (previous[0] in {"word", "number"} or previous == ("punct", ")"))
+                    and (
+                        previous[0] == "number"
+                        or (
+                            previous[0] == "word"
+                            and not keyword(last, EXPRESSION_KEYWORDS)
+                        )
+                        or (previous == ("punct", ")") and last not in control_closes)
+                    )
                     and re.match(r"\s*[0-9]", source[index + 1 :])
                 ):
                     tokens.append(("punct", "/"))
                     index += 1
                     continue
-                assert previous is None or previous[1] in {
-                    "(",
-                    "[",
-                    "{",
-                    "=",
-                    ":",
-                    ",",
-                    "!",
-                    "?",
-                    ";",
-                    "return",
-                    "throw",
-                    "&",
-                    "|",
-                    ">",
-                }, "Ambiguous JavaScript slash syntax"
+                assert (
+                    previous is None
+                    or keyword(last, {"return", "throw"})
+                    or (previous[0] == "punct" and previous[1] in "([{=:,!?;&|>")
+                ), "Ambiguous JavaScript slash syntax"
                 index += 1
                 in_class = False
                 while index < len(source):
@@ -142,6 +171,10 @@ def javascript_tokens(source: str) -> list[tuple[str, str]]:
                     braces -= 1
                 elif char == "{":
                     braces += 1
+                elif char == "(":
+                    parens.append(keyword(len(tokens) - 1, CONTROL_KEYWORDS))
+                elif char == ")" and parens and parens.pop():
+                    control_closes.add(len(tokens))
                 tokens.append(("punct", char))
                 index += 1
         assert not stop_at_brace, "Unterminated JavaScript template substitution"
