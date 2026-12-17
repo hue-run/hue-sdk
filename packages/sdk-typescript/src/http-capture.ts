@@ -105,7 +105,19 @@ function isHttpCredentialKey(key: string): boolean {
       "password",
       "credential",
       "credentials",
-    ].includes(name) || /(?:apikey|secret|password|credential)$/.test(name)
+      // OAuth grants and signed URLs: each can be redeemed or replayed by a trace reader.
+      "code",
+      "devicecode",
+      "codechallenge",
+      "samlresponse",
+      "subjecttoken",
+      "actortoken",
+      "idtokenhint",
+      "sig",
+    ].includes(name) ||
+    /(?:apikey|secret|password|credential|securitytoken|signature|assertion|verifier|jwt)$/.test(
+      name,
+    )
   );
 }
 
