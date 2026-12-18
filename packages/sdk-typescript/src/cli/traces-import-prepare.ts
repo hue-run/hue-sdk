@@ -251,7 +251,7 @@ export async function unsafeBundleDirectory(directory: string): Promise<string |
     const info = await handle.stat();
     if (info.uid !== process.getuid()) return `${directory} belongs to another account`;
     if (info.mode & 0o022)
-      return `${directory} can be written by other accounts (mode ${(info.mode & 0o777).toString(8)}); chmod 700 it`;
+      return `${directory} can be written by other accounts (mode ${(info.mode & 0o777).toString(8)})`;
     return undefined;
   } finally {
     await handle.close();
