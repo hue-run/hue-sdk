@@ -1,4 +1,4 @@
-import { readFile, rename, stat, writeFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { sdkVersion } from "../version.js";
@@ -9,7 +9,13 @@ import {
   type TraceImportManifest,
   type TraceImportTotals,
 } from "./traces-import-convert.js";
-import { MANIFEST_FILE, manifestTooLarge, PROGRESS_FILE } from "./traces-import-prepare.js";
+import {
+  MANIFEST_FILE,
+  manifestTooLarge,
+  PROGRESS_FILE,
+  unsafeBundleDirectory,
+  writePrivate,
+} from "./traces-import-prepare.js";
 
 /**
  * `hue traces import upload`: delivers a prepared bundle to Hue's import routes with the
@@ -285,8 +291,7 @@ export class Progress {
     this.writing = this.writing.then(async () => {
       if (this.failure) return;
       try {
-        await writeFile(`${this.path}.tmp`, bytes, { mode: 0o600 });
-        await rename(`${this.path}.tmp`, this.path);
+        await writePrivate(this.path, bytes);
       } catch (error) {
         this.failure = error as NodeJS.ErrnoException;
         this.onFailure?.();
@@ -307,6 +312,10 @@ export async function uploadTraceBundle(
   const importUrl = parseImportUrl(options.importUrl);
   const base = importUrl.href;
   const importId = IMPORT_PATH.exec(importUrl.pathname)![1]!;
+  // A directory that cannot be opened is reported by the manifest read below.
+  const unsafe = await unsafeBundleDirectory(options.directory).catch(() => undefined);
+  if (unsafe)
+    throw new UploadStop(`${unsafe}; move the bundle to a private directory`, "bundle_invalid");
   const manifestBytes = await readFile(join(options.directory, MANIFEST_FILE)).catch(() => {
     throw new UploadStop(
       `${options.directory} holds no ${MANIFEST_FILE}; run hue traces import prepare first`,
