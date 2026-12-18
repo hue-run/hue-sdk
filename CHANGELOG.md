@@ -8,6 +8,15 @@ refuses to publish a version without a matching entry below.
 
 ## @hue-run/sdk (TypeScript)
 
+### Unreleased
+
+#### Security
+
+- `hue traces import prepare` and `upload` no longer write bundle files or `progress.json` through
+  a symbolic link another account planted in the bundle directory. Each file is written through a
+  new, randomly named temporary file, and both steps refuse a bundle directory that is a symbolic
+  link, belongs to another account, or that group or others can write.
+
 ### [0.32.2] - 2026-12-11
 
 #### Changed

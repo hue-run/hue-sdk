@@ -1,6 +1,15 @@
-import { createHash } from "node:crypto";
-import type { Dirent } from "node:fs";
-import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { constants, type Dirent } from "node:fs";
+import {
+  type FileHandle,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+} from "node:fs/promises";
 import { basename, join, relative, resolve, sep } from "node:path";
 import { gzipSync } from "node:zlib";
 import { sdkVersion } from "../version.js";
@@ -51,6 +60,9 @@ export const MANIFEST_FILE = "manifest.json";
 export const PROGRESS_FILE = "progress.json";
 const BATCH_FILE = /^[0-9a-f]{32}\.[0-9a-f]{64}\.json\.gz$/;
 const BLOB_FILE = /^[0-9a-f]{64}\.blob$/;
+/** `<file>.<uuid>.tmp` as {@link writePrivate} names it, or `<file>.tmp` as earlier versions did. */
+const TEMPORARY_FILE =
+  /^(.+?)(?:\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?\.tmp$/;
 
 export interface PrepareReport {
   manifest_digest: string;
@@ -218,27 +230,54 @@ export function defaultOutputDirectory(input: string): string {
   return `${path.endsWith(sep) ? path.slice(0, -1) : path}.hue-import`;
 }
 
-/** Creates the output directory (mode 0700), or accepts one that holds only an earlier
- * preparation's files; a directory an upload has started in is refused. */
-async function prepareOutputDirectory(directory: string): Promise<void> {
-  let existing: string[];
+/** Why `directory` cannot hold a bundle, or undefined: another account could plant names in a
+ * symbolic link, a directory it owns, or one group or others can write. */
+export async function unsafeBundleDirectory(directory: string): Promise<string | undefined> {
+  // Windows has no owner id or mode bits to check.
+  if (!process.getuid) return undefined;
+  let handle: FileHandle;
   try {
-    existing = await readdir(directory);
+    handle = await open(
+      directory,
+      constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+    );
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    await mkdir(directory, { recursive: true, mode: 0o700 });
-    return;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ELOOP" || code === "ENOTDIR")
+      return `${directory} is a symbolic link or not a directory`;
+    throw error;
   }
+  try {
+    const info = await handle.stat();
+    if (info.uid !== process.getuid()) return `${directory} belongs to another account`;
+    if (info.mode & 0o022)
+      return `${directory} can be written by other accounts (mode ${(info.mode & 0o777).toString(8)})`;
+    return undefined;
+  } finally {
+    await handle.close();
+  }
+}
+
+/** Creates the output directory (mode 0700), or accepts one that holds only an earlier
+ * preparation's files; a directory an upload has started in is refused, and so is one
+ * {@link unsafeBundleDirectory} refuses. */
+async function prepareOutputDirectory(directory: string): Promise<void> {
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const unsafe = await unsafeBundleDirectory(directory);
+  if (unsafe) throw new PrepareError(`${unsafe}; choose another --out`);
+  const existing = await readdir(directory);
   if (existing.includes(PROGRESS_FILE))
     throw new PrepareError(
       `${directory} holds an upload in progress (${PROGRESS_FILE}); choose another --out`,
     );
   const own = (name: string) =>
     name === MANIFEST_FILE || BATCH_FILE.test(name) || BLOB_FILE.test(name);
-  /** A temporary file this helper writes before its rename (`<file>.tmp`), left behind when a
+  /** A temporary file {@link writePrivate} writes before its rename, left behind when a
    * preparation or an upload was interrupted between the two. */
-  const ownTemporary = (name: string) =>
-    name.endsWith(".tmp") && (own(name.slice(0, -4)) || name.slice(0, -4) === PROGRESS_FILE);
+  const ownTemporary = (name: string) => {
+    const stem = TEMPORARY_FILE.exec(name)?.[1];
+    return stem !== undefined && (own(stem) || stem === PROGRESS_FILE);
+  };
   const foreign = existing.filter((name) => !own(name) && !ownTemporary(name));
   if (foreign.length)
     throw new PrepareError(`${directory} is not empty (${foreign[0]}); choose another --out`);
@@ -267,9 +306,21 @@ export function manifestTooLarge(bytes: Uint8Array): string | undefined {
   return undefined;
 }
 
-async function writePrivate(path: string, bytes: Uint8Array | string): Promise<void> {
-  const temporary = `${path}.tmp`;
-  await writeFile(temporary, bytes, { mode: 0o600, flag: "w" });
+/** Writes `path` (mode 0600) through a temporary file of an unpredictable name and an atomic
+ * rename. The temporary file is created new: never through a symbolic link or into a file that
+ * already exists. */
+export async function writePrivate(path: string, bytes: Uint8Array | string): Promise<void> {
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  const file = await open(
+    temporary,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+    0o600,
+  );
+  try {
+    await file.writeFile(bytes);
+  } finally {
+    await file.close();
+  }
   await rename(temporary, path);
 }
 

@@ -957,7 +957,8 @@ the report as one object:
   `hue.import.original_trace_id` and `hue.import.original_span_id`.
 
 An existing `--out` directory is accepted only while it holds nothing but an earlier preparation
-and no upload has started in it.
+and no upload has started in it. `prepare` and `upload` both refuse a bundle directory that is a
+symbolic link, belongs to another account, or that group or others can write (`chmod 700` it).
 
 **Authorize.** Call `prepare_trace_import` over the Hue MCP with the report's `manifest_digest`,
 `totals` and `source`. It answers the import id, `upload_url` and an `authorization` (`hue_it_` and

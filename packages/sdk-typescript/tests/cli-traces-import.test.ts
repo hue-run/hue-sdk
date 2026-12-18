@@ -12,6 +12,7 @@ import {
   rename,
   rm,
   stat,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -1482,6 +1483,8 @@ describe("hue traces import prepare", () => {
       `${trace.trace_id}.${trace.batches[0]!.sha256}.json.gz.tmp`,
       `${"c".repeat(64)}.blob.tmp`,
       "progress.json.tmp",
+      "manifest.json.0b7e4c1a-9d2f-4e6b-8a3c-5f1d2e7b9c40.tmp",
+      "progress.json.6a1f0e2d-3c4b-4a5e-9f8d-7c6b5a4e3d21.tmp",
     ];
     for (const name of leftovers) await writeFile(join(directory, name), "partial");
     const again = await run(["import", "prepare", input, "--out", directory, "--json"]);
@@ -1501,6 +1504,34 @@ describe("hue traces import prepare", () => {
     const blocked = await run(["import", "prepare", input, "--out", directory]);
     expect(blocked.code).toBe(1);
     expect(blocked.stderr).toContain("is not empty (manifest.json.tmp)");
+  });
+
+  test("refuses a bundle directory another account could plant names in", async () => {
+    const { directory } = await preparedBundle({ "a.json": Buffer.from(otlpFile) });
+    const input = directory.replace(/\.hue-import$/, "");
+    const linked = `${input}.linked`;
+    await symlink(directory, linked);
+    const throughLink = await run(["import", "prepare", input, "--out", linked]);
+    expect(throughLink.code).toBe(1);
+    expect(throughLink.stderr).toContain("is a symbolic link or not a directory");
+    const upload = [
+      "--authorization-file",
+      await authorizationFile(input, [
+        TOKEN,
+        `https://hue.example/api/v1/trace-imports/${IMPORT_ID}`,
+      ]),
+    ];
+    const uploadLinked = await run(["import", "upload", linked, ...upload, "--json"]);
+    expect(uploadLinked.code).toBe(1);
+    expect(uploadLinked.stderr).toContain("is a symbolic link or not a directory");
+    await chmod(directory, 0o770);
+    const shared = await run(["import", "prepare", input, "--out", directory]);
+    expect(shared.code).toBe(1);
+    expect(shared.stderr).toContain("can be written by other accounts (mode 770)");
+    const uploadShared = await run(["import", "upload", directory, ...upload, "--json"]);
+    expect(uploadShared.code).toBe(1);
+    expect(uploadShared.stderr).toContain("can be written by other accounts");
+    expect((await readdir(directory)).filter((name) => name.startsWith("progress"))).toEqual([]);
   });
 
   test("prints usage for bad arguments", async () => {
@@ -2123,21 +2154,26 @@ describe("hue traces import upload", () => {
     const { directory } = await preparedBundle();
     const server = hue();
     const file = await authorizationFile(directory, [TOKEN, server.url]);
-    // The checkpoint's temporary path is taken by a directory: every write fails with EISDIR,
-    // whatever this process may read or write (permissions are not relied on).
-    await mkdir(join(directory, "progress.json.tmp"));
+    // Once the upload has read progress.json, its path is taken by a directory: every write's
+    // rename fails with EISDIR, whatever this process may read or write (permissions are not
+    // relied on).
+    let taken = false;
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => void unhandled.push(reason);
     process.on("unhandledRejection", onUnhandled);
     try {
-      const result = await run([
-        "import",
-        "upload",
-        directory,
-        "--authorization-file",
-        file,
-        "--json",
-      ]);
+      const result = await run(
+        ["import", "upload", directory, "--authorization-file", file, "--json"],
+        {
+          fetch: async (input, init) => {
+            if (!taken) {
+              taken = true;
+              await mkdir(join(directory, "progress.json"));
+            }
+            return fetch(input, init);
+          },
+        },
+      );
       expect(result.code).toBe(1);
       const report = JSON.parse(result.stdout) as Record<string, any>;
       expect(report.state).toBe("failed");
@@ -2180,7 +2216,8 @@ describe("hue traces import upload", () => {
       progress.trace("a".repeat(32)).state = "verified";
       await progress.changed();
       expect(JSON.parse(await readFile(path, "utf8")).traces).toHaveProperty("a".repeat(32));
-      await mkdir(`${path}.tmp`);
+      await rm(path);
+      await mkdir(path);
       // Within the interval: scheduled on the timer, not awaited by the caller.
       progress.trace("b".repeat(32));
       await progress.changed();
@@ -2188,14 +2225,13 @@ describe("hue traces import upload", () => {
       await new Promise((resolve) => setTimeout(resolve, 250));
       expect(progress.failure?.code).toBe("EISDIR");
       expect(failures).toBe(1);
-      // Nothing more is written or reported twice; the earlier file stands.
+      // Nothing more is written or reported twice; nothing replaced the directory.
       progress.trace("c".repeat(32));
       await progress.changed();
       await progress.flush();
       expect(failures).toBe(1);
-      expect(Object.keys(JSON.parse(await readFile(path, "utf8")).traces)).toEqual([
-        "a".repeat(32),
-      ]);
+      expect((await stat(path)).isDirectory()).toBe(true);
+      expect((await readdir(root)).filter((name) => name.endsWith(".tmp"))).toHaveLength(1);
       expect(unhandled).toEqual([]);
     } finally {
       process.off("unhandledRejection", onUnhandled);
