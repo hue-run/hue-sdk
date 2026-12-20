@@ -772,6 +772,53 @@ describe("installed evaluation API and runner contract", () => {
     );
   });
 
+  test("refuses a repetition count past Hue's 1 to 10 before building any case", async () => {
+    // Hue stores 1 to 10 repetitions; a larger count from the origin would otherwise build one
+    // work unit per case per repetition before any case starts.
+    const run = (repetitions: number) => {
+      let built = false;
+      const client = {
+        baseUrl: "http://hue.invalid",
+        checkConnection: async () => ({ id: "p" }),
+        getExperiment: async () => ({
+          id: "e",
+          datasetVersionId: "v",
+          caseCount: 1,
+          repetitions,
+          evaluation: { scorerVersions: [] },
+        }),
+        getDatasetVersion: async () => ({ frozenAt: "2026-12-01T00:00:00Z", contentDigest: "d" }),
+        listExperimentItems: async () => {
+          built = true;
+          return { items: [{ id: "c" }], nextCursor: null };
+        },
+      };
+      const hue = {
+        transport: { options: { baseUrl: client.baseUrl } },
+        checkConnection: async () => ({ id: "p" }),
+      };
+      return runExperiment({
+        client,
+        hue,
+        experimentId: "e",
+        checkpointDirectory: join(tmpdir(), `hue-repetitions-${randomUUID()}`),
+        persistResultContent: false,
+        traceEvidence: { mode: "omit", reason: "Repetition bound" },
+        target: async () => {
+          throw new Error("no case should start");
+        },
+      } as never).then(
+        () => ({ built, error: undefined }),
+        (error: unknown) => ({ built, error: (error as Error).message }),
+      );
+    };
+    expect(await run(11)).toEqual({
+      built: true,
+      error: "Experiment repetitions must be an integer from 1 to 10",
+    });
+    expect((await run(10)).error).not.toContain("repetitions");
+  });
+
   test("a failure consumed by another flush cannot acknowledge incomplete case evidence", async () => {
     const f = fixture();
     const exp = f.create();

@@ -2357,6 +2357,38 @@ def test_repeated_experiment_is_refused_by_a_server_without_repetitions(
         arguments["hue"].shutdown()
 
 
+def test_repetitions_past_hues_bound_are_refused_before_any_case(evaluation_receiver, tmp_path):
+    # Hue stores 1 to 10 repetitions. A larger count from the origin is refused before the run
+    # builds one work unit per case per repetition.
+    receiver, calls = evaluation_receiver, []
+    receiver.repetitions = 11
+    arguments = options(
+        receiver, tmp_path, lambda _inputs, _context: calls.append(1), evidence=_omit()
+    )
+    try:
+        with pytest.raises(ValueError, match="integer from 1 to 10"):
+            run_experiment(**arguments)
+        assert calls == [] and receiver.starts == 0
+    finally:
+        arguments["hue"].shutdown()
+
+
+def test_ten_repetitions_still_run(evaluation_receiver, tmp_path):
+    receiver, calls = evaluation_receiver, []
+    receiver.repetitions = 10
+    arguments = options(
+        receiver,
+        tmp_path,
+        lambda _inputs, context: calls.append(context.repetition),
+        evidence=_omit(),
+    )
+    try:
+        run_experiment(**arguments)
+        assert sorted(calls) == list(range(1, 11))
+    finally:
+        arguments["hue"].shutdown()
+
+
 def test_client_sends_repetition_fields_only_above_one(evaluation_receiver):
     receiver = evaluation_receiver
     client = EvaluationClient(receiver.url, "synthetic-key")

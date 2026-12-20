@@ -788,8 +788,10 @@ export async function runExperiment(options: RunExperimentOptions): Promise<Runn
   if (items.length !== experiment.caseCount)
     throw new Error("Frozen experiment case count differs from API items");
   const repetitions = experiment.repetitions ?? 1;
-  if (!Number.isSafeInteger(repetitions) || repetitions < 1)
-    throw new Error("Experiment repetitions must be a positive integer");
+  // Hue stores 1 to 10, as createExperiment sends; a larger count would build one work unit per
+  // case per repetition before any case starts.
+  if (!Number.isSafeInteger(repetitions) || repetitions < 1 || repetitions > 10)
+    throw new Error("Experiment repetitions must be an integer from 1 to 10");
   // Every case runs once per repetition: repetition 1 of every case first, then repetition 2.
   const units = Array.from({ length: repetitions }, (_, index) =>
     items.map((item) => ({ item, repetition: index + 1 })),
