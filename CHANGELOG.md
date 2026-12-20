@@ -8,6 +8,15 @@ refuses to publish a version without a matching entry below.
 
 ## @hue-run/sdk (TypeScript)
 
+### [0.32.3] - 2026-12-20
+
+#### Fixed
+
+- `runExperiment` refuses an experiment whose `repetitions` is outside 1 to 10, the range Hue
+  accepts, with "Experiment repetitions must be an integer from 1 to 10", before it reads a
+  checkpoint or starts a case. A larger count from the origin previously built one work unit per
+  case per repetition first.
+
 ### [0.32.2] - 2026-12-11
 
 #### Changed
@@ -2333,6 +2342,15 @@ No registry release is claimed until publication and registry acceptance complet
 - Documented runtime and integration matrix, including dependency-resolution and cross-language content and delivery boundaries; verified release archives and registry bytes.
 
 ## hue-run (Python)
+
+### [0.16.3] - 2026-12-20
+
+#### Fixed
+
+- `run_experiment` refuses an experiment whose `repetitions` is outside 1 to 10, the range Hue
+  accepts, with "Experiment repetitions must be an integer from 1 to 10", before it reads a
+  checkpoint or starts a case. A larger count from the origin previously exhausted memory or hung
+  while building one work unit per case per repetition.
 
 ### [0.16.2] - 2026-12-11
 
