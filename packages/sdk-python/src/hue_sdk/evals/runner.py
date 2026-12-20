@@ -458,8 +458,8 @@ def run_experiment(
     if len(items) != experiment["caseCount"]:
         raise ValueError("Frozen experiment case count differs from its API items.")
     repetitions = experiment.get("repetitions", 1)
-    if type(repetitions) is not int or repetitions < 1:
-        raise ValueError("Experiment repetitions must be a positive integer.")
+    if type(repetitions) is not int or not 1 <= repetitions <= 10:
+        raise ValueError("Experiment repetitions must be an integer from 1 to 10.")
     if repetitions > 1 and any("executions" not in item for item in items):
         raise ValueError(
             "This Hue server does not report each repetition's execution; it cannot run an "
