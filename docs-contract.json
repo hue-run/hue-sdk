@@ -787,10 +787,10 @@
     "description": "Add and verify Hue tracing with the Hue TypeScript or Python SDK or an existing OpenTelemetry setup: choose the integration, instrument requests, model calls and tools, set content and media capture, and confirm what Hue stored. Use when a developer asks to set up, integrate or troubleshoot Hue, or to check that requests, content or files reach Hue. Also use when the repository already uses Hue (@hue-run/sdk, hue-run, HUE_API_KEY or .env.hue) and the developer asks to investigate production traces, turn a trace into a case, connect an agent to Hue's simulated apps or run hue eval: this skill routes those to their Hue documentation. Preserves the application's model provider, framework, prompts, behavior, exporters and redaction.",
     "metadata": {
       "author": "hue-run",
-      "version": "0.8.28"
+      "version": "0.8.29"
     },
     "name": "hue",
-    "sha256": "sha256:aa7f5fd83e2d44b455c9e43324e1e950e0cfa26243ae47f1533db5a70bc3e3a5",
+    "sha256": "sha256:5bbb99e35e7c995f0a7a9b65707fd0c2b0d6763a57076bd2e71e32ebd11bc28b",
     "source": "skills/hue/SKILL.md"
   }
 }
