@@ -2343,6 +2343,15 @@ No registry release is claimed until publication and registry acceptance complet
 
 ## hue-run (Python)
 
+### Unreleased
+
+#### Fixed
+
+- `Hue.validate_project`, and `verify_trace` and `run_experiment` through it, read at most 64 KiB
+  of the project response after decompression and fail with `ProjectValidationError` past it. A
+  larger or expanding body from the origin was previously read whole. The client asks only for
+  gzip or deflate and refuses responses in any other content encoding.
+
 ### [0.16.3] - 2026-12-20
 
 #### Fixed
