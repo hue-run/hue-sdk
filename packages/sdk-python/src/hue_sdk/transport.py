@@ -76,6 +76,7 @@ PENDING_PARENT_KEY = "hue.pending_parent_id"
 # Every trace acknowledgement from a receiver that accepts placeholders carries this header
 # set to "1". Without it the receiver predates them and rejects each one (end time 0).
 PLACEHOLDERS_HEADER = "Hue-Pending-Spans"
+_BOUNDED_ENCODINGS = frozenset({"", "identity", "gzip", "x-gzip", "deflate"})
 
 
 def reject_positional_api_key(base_url: object) -> None:
@@ -200,6 +201,7 @@ class SafeSession(requests.Session):
         limits: AdvertisedLimits | None = None,
     ) -> None:
         super().__init__()
+        self.headers["Accept-Encoding"] = "gzip, deflate"
         self.signal = signal
         self._request_lock = Lock()
         self.placeholders = 0
@@ -337,8 +339,10 @@ class SafeSession(requests.Session):
         self, method: str, url: str, *, placeholders: int = 0, **kwargs: Any
     ) -> requests.Response:
         kwargs["allow_redirects"] = False
+        # A caller that streams reads under its own cap; every other body is read here.
+        bounded = bool(self.signal) or not kwargs.get("stream")
+        kwargs["stream"] = True
         if self.signal:
-            kwargs["stream"] = True
             self.last_failure = None
         try:
             response = super().request(method, url, **kwargs)
@@ -347,15 +351,21 @@ class SafeSession(requests.Session):
                     self.limits.adopt(response.headers)
                 except Exception:
                     pass  # Reading advertised limits never fails the request.
-            if self.signal:
-                # The acknowledgement has no legitimate need for a large body.
-                # Bound decompressed bytes, including HTTP error bodies.
+            # urllib3 bounds gzip and deflate output per read; its brotli decoder can expand a
+            # whole body before the first chunk is returned.
+            encoding = response.headers.get("Content-Encoding", "")
+            if not {e.strip().lower() for e in encoding.split(",")} <= _BOUNDED_ENCODINGS:
+                response.close()
+                raise requests.RequestException("Hue response uses an unsupported encoding.")
+            if bounded:
+                # Acknowledgements and the project document have no legitimate need for a
+                # large body. Bound decompressed bytes, including HTTP error bodies.
                 content = bytearray()
                 try:
                     for chunk in response.iter_content(chunk_size=4096):
                         content.extend(chunk)
                         if len(content) > 65_536:
-                            raise requests.RequestException("Hue OTLP response exceeds its limit.")
+                            raise requests.RequestException("Hue response exceeds its limit.")
                     response._content = bytes(content)
                     response._content_consumed = True  # type: ignore[attr-defined]
                 finally:
