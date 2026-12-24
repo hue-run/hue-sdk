@@ -41,6 +41,11 @@ WORLD_NOW = "2026-03-02T15:00:00.000Z"
 REST = "https://app.hue.test/api/sim/gmail.googleapis.com/gmail/v1"
 
 
+def served_from(origin: str, value: dict) -> dict:
+    """``value`` with the fixture's mirrors on ``origin``: a client refuses mirrors off its own."""
+    return json.loads(json.dumps(value).replace("https://app.hue.test", origin))
+
+
 def gateway_run(**overrides):
     run = {
         "id": RUN_ID,
@@ -418,7 +423,7 @@ def test_mcp_config_file_is_owner_only_and_removed_afterwards():
 def test_create_forwards_trace_context_and_revision_and_validates_them(receiver):
     client = EnvironmentClient(receiver.url, KEY)
     traceparent = "00-" + "1" * 32 + "-" + "2" * 16 + "-01"
-    reply(receiver, gateway_run(traceparent=traceparent), status=201)
+    reply(receiver, served_from(receiver.url, gateway_run(traceparent=traceparent)), status=201)
     run = client.create_run(
         idempotency_key="execution:abc",
         environment_version_id=VERSION_ID,
@@ -466,7 +471,7 @@ def test_retry_after_is_honored_and_bounded(receiver, backoff):
     client = EnvironmentClient(receiver.url, KEY, max_attempts=3)
     reply(receiver, {"error": "rate_limited"}, status=429, **{"Retry-After": "1"})
     reply(receiver, {"error": "rate_limited"}, status=503, **{"Retry-After": "99999"})
-    reply(receiver, gateway_run(), status=201)
+    reply(receiver, served_from(receiver.url, gateway_run()), status=201)
     run = client.create_run(idempotency_key="k", environment_version_id=VERSION_ID)
     assert run["id"] == RUN_ID
     assert [call.args[0] for call in backoff.call_args_list] == [1.0, 10.0]

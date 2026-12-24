@@ -92,6 +92,11 @@ function gatewayRun(overrides: Partial<EnvironmentRun> = {}): EnvironmentRun {
   };
 }
 
+/** `value` with the fixture's mirrors on `origin`: a client refuses mirrors off its own origin. */
+function servedFrom<T>(origin: string, value: T): T {
+  return JSON.parse(JSON.stringify(value).replaceAll("https://app.hue.test", origin)) as T;
+}
+
 const servers: ReturnType<typeof Bun.serve>[] = [];
 afterEach(async () => {
   for (const server of servers.splice(0)) await server.stop(true);
@@ -145,7 +150,10 @@ function worldApi(
         });
       if (path === "/environment-runs" && request.method === "POST") {
         if (options.create) return options.create(body!);
-        created ??= gatewayRun({ traceparent: (body!.traceparent as string) ?? null });
+        created ??= servedFrom(
+          url.origin,
+          gatewayRun({ traceparent: (body!.traceparent as string) ?? null }),
+        );
         return Response.json(created, { status: 201 });
       }
       if (path.endsWith("/finish")) {
@@ -570,7 +578,7 @@ describe("environment client World API", () => {
               { error: "rate_limited" },
               { status: 429, headers: { "retry-after": "1", "x-hue-diagnostic": "rate_limited" } },
             )
-          : Response.json(gatewayRun(), { status: 201 }),
+          : Response.json(servedFrom(api.baseUrl, gatewayRun()), { status: 201 }),
     });
     const client = createEnvironmentClient({ apiKey: key, baseUrl: api.baseUrl, maxAttempts: 3 });
     const run = await client.createRun({ idempotencyKey: "k", environmentVersionId: versionId });
@@ -827,7 +835,11 @@ describe("environment target with a gateway world", () => {
     // The agent got the world and its first MCP mirror as `mcp`; no legacy capability was minted
     // and no Hue-native tools were bound for a gateway world.
     expect(seen.world).toMatchObject({ id: runId, token });
-    expect(seen.mcp).toEqual({ url: mirror, token, expiresAt: seen.world!.expiresAt });
+    expect(seen.mcp).toEqual({
+      url: servedFrom(api.baseUrl, mirror),
+      token,
+      expiresAt: seen.world!.expiresAt,
+    });
     expect(seen.tools).toEqual({});
     expect(api.requests.some((request) => request.path.endsWith("/mcp-capability"))).toBe(false);
     expect(warnings).toEqual([]);
