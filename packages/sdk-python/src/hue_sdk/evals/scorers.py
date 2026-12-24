@@ -14,6 +14,7 @@ from typing import Any
 from ._json import (
     CASE_VALUE_BYTES,
     CASE_VALUE_NODES,
+    VALUE_BYTES,
     aggregate_bounds,
     encode,
     json_equal,
@@ -115,6 +116,7 @@ def _skip(reason: str) -> Score:
 _SCHEMA_VALIDATOR_HINT = (
     "JSON Schema scoring requires the optional evals extra: pip install 'hue-run[evals]'"
 )
+_SCHEMA_FRAME_BYTES = CASE_VALUE_BYTES + VALUE_BYTES + len(b'{"output":,"schema":}')
 
 
 def _schema_validator_available() -> bool:
@@ -128,6 +130,11 @@ def _schema_score(schema: Any, output: Any, timeout_millis: int) -> Score:
             "state": "error",
             "error": {"type": "SchemaValidatorUnavailable", "message": _SCHEMA_VALIDATOR_HINT},
         }
+    json_value(output, CASE_VALUE_BYTES, max_nodes=CASE_VALUE_NODES)
+    try:
+        json_value(schema)
+    except ValueError:
+        return {"state": "error", "error": {"type": "InvalidSchema"}}
     # Async execution is not part of JSON Schema and cannot be opted into by stored config.
     pending = [schema]
     while pending:

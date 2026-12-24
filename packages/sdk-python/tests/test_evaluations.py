@@ -1801,10 +1801,11 @@ def test_installed_wheel_runs_evaluations_and_schema_subprocess(
         check=True,
         capture_output=True,
     )
-    program = """
-import os, hue_sdk
+    program = r"""
+import os, subprocess, sys, hue_sdk
 from hue_sdk import Hue
 from hue_sdk.evals import EvaluationClient, TraceEvidence, run_experiment, builtins, score_locally
+from hue_sdk.evals._json import encode
 assert os.environ['CONSUMER'] in hue_sdk.__file__
 client = EvaluationClient(os.environ['HUE_BASE_URL'], os.environ['HUE_API_KEY'])
 assert client.get_eval_set_version(os.environ['VERSION'])['evalSetId'] == os.environ['DATASET']
@@ -1820,6 +1821,31 @@ result = score_locally({'definition':builtins.json_schema({'type':'null'})},
     {'inputs':None,'has_output':True,'output':None,'has_expected':False,
      'metadata':{},'execution_state':'succeeded'})
 assert result['metrics'][0]['value'] is True
+output = 'x' * (1_048_576 - 2)
+schema = {'type':'string','description':'x' * (200_000 - 34)}
+context = {'inputs':None,'has_output':True,'output':output,'has_expected':False,
+           'metadata':{},'execution_state':'succeeded'}
+assert len(encode(output)) == 1_048_576
+assert len(encode(schema)) == 200_000
+exact = score_locally({'definition':builtins.json_schema(schema)}, context)
+assert exact['state'] == 'scored', exact
+assert exact['metrics'][0]['value'] is True
+assert score_locally({'definition':builtins.json_schema({'type':'integer'})},
+    context)['metrics'][0]['value'] is False
+invalid_schema = {'state':'error','error':{'type':'InvalidSchema'}}
+assert score_locally({'definition':builtins.json_schema({'type':'not-a-type'})},
+    context) == invalid_schema
+definition = builtins.json_schema(schema)
+definition['config']['schema']['description'] += 'x'
+assert score_locally({'definition':definition}, context) == invalid_schema
+assert score_locally({'definition':builtins.json_schema(True)},
+    {**context, 'output':output + 'x'}) == {'state':'error','error':{'type':'LocalScorerError'}}
+oversized_frame = subprocess.run(
+    [sys.executable, '-I', '-m', 'hue_sdk.evals._schema_worker'], check=True,
+    input=encode({'schema':schema,'output':output}) + b' ', capture_output=True, timeout=5,
+)
+assert oversized_frame.stdout == b'{"error":true}\n'
+print('1 MiB output with 200 KB schema scored successfully')
 print('installed evaluation wheel passed')
 """
     completed = subprocess.run(
@@ -1838,6 +1864,7 @@ print('installed evaluation wheel passed')
         capture_output=True,
         text=True,
     )
+    assert "1 MiB output with 200 KB schema scored successfully" in completed.stdout
     assert "installed evaluation wheel passed" in completed.stdout
     assert "synthetic-wheel-key" not in completed.stdout + completed.stderr
 
