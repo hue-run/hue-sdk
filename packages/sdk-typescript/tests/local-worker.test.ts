@@ -445,7 +445,7 @@ function fixture(options: {
               ...provider.provider,
               surfaces: provider.provider.surfaces.map((surface) => ({
                 ...surface,
-                endpoint: "https://simulation.invalid/gmail-mcp",
+                endpoint: `${new URL(request.url).origin}/gmail-mcp`,
                 bearer,
               })),
             },
@@ -860,7 +860,7 @@ describe("local agent worker", () => {
       expect(f.item.metadata).toEqual({ provenance: "evaluator-private" });
       expect(received?.environmentRunId).toBe(received?.connectionBundle?.environmentRunId);
       expect(received?.mcp).toEqual({
-        url: "https://simulation.invalid/gmail-mcp",
+        url: `${f.baseUrl}/gmail-mcp`,
         token: f.bearer,
         expiresAt: f.expiresAt,
       });
@@ -869,7 +869,7 @@ describe("local agent worker", () => {
       const saved = await checkpointContents(directory);
       for (const secret of [
         f.bearer,
-        "https://simulation.invalid/gmail-mcp",
+        `${f.baseUrl}/gmail-mcp`,
         f.expiresAt,
         '"connectionBundle"',
         '"bearer"',

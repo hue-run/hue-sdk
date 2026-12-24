@@ -15,6 +15,7 @@ import {
   attemptBaselineV2,
   projectMcpConnectionV2,
   requestedAttemptProvidersV2,
+  requireHueOriginV2,
   validateAttemptConnectionBundleV2,
   type ActualAgentManifestInputV2,
   type AttemptBaselineV2,
@@ -500,9 +501,10 @@ export async function runEnvironmentTarget(
         );
         return undefined;
       }
-      connectionBundle = validateAttemptConnectionBundleV2(prepared.bundle, {
-        requireFresh: true,
-      });
+      connectionBundle = requireHueOriginV2(
+        validateAttemptConnectionBundleV2(prepared.bundle, { requireFresh: true }),
+        options.client.baseUrl,
+      );
       const projected = projectMcpConnectionV2(
         connectionBundle,
         options.requested.mcpSurface.providerInstanceKey,

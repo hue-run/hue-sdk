@@ -121,7 +121,7 @@ function fixture() {
     }),
     evidenceSource: "caller_supplied" as const,
   };
-  const bundle = (generation: number, bearer: string): AttemptConnectionBundleV2 =>
+  const bundle = (generation: number, bearer: string, origin: string): AttemptConnectionBundleV2 =>
     attemptConnectionBundleV2.parse({
       schemaVersion: 2,
       bindingId,
@@ -134,7 +134,7 @@ function fixture() {
           ...provider,
           surfaces: provider.surfaces.map((surface) => ({
             ...surface,
-            endpoint: `https://simulation.invalid/api/v1/provider-facades/${bindingId}/${randomUUID()}`,
+            endpoint: `${origin}/api/v1/provider-facades/${bindingId}/${randomUUID()}`,
             bearer,
           })),
         },
@@ -179,10 +179,10 @@ describe("attempt connection client", () => {
               evidenceSource: "caller_supplied",
               findings: [],
             },
-            bundle: data.bundle(0, "a".repeat(48)),
+            bundle: data.bundle(0, "a".repeat(48), new URL(request.url).origin),
           });
         if (path.endsWith("/refresh")) {
-          const bundle = data.bundle(1, "b".repeat(48));
+          const bundle = data.bundle(1, "b".repeat(48), new URL(request.url).origin);
           if (drift)
             bundle.providers[0]!.surfaces[0]!.helperConfigurationDigest =
               digest("untrusted-change");
