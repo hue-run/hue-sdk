@@ -84,6 +84,28 @@ export function scrubHttpUrl(value: string | URL): URL {
   return url;
 }
 
+const uriKeys = new Set(["url.full", "http.url", "http.target", "url.path", "url.query"]);
+
+/** An event, link or log record's URI fields without credentials; a value that fails is omitted. */
+export function scrubUriAttributes<V>(
+  attributes: Readonly<Record<string, V>>,
+): Record<string, V | string> {
+  if (!Object.keys(attributes).some((key) => uriKeys.has(key))) return attributes;
+  return Object.fromEntries(
+    Object.entries(attributes).flatMap(([key, value]): [string, V | string][] => {
+      if (!uriKeys.has(key)) return [[key, value]];
+      if (key === "url.query" || typeof value !== "string") return [];
+      const path = key === "http.target" || key === "url.path";
+      try {
+        const url = scrubHttpUrl(path ? new URL(value, "http://http-capture.invalid") : value);
+        return [[key, path ? url.pathname : url.href]];
+      } catch {
+        return [];
+      }
+    }),
+  );
+}
+
 /** HTTP names can retain a full URL after a provider clips all identifying attributes. */
 export function scrubHttpSpanName(name: string): string {
   return name.replace(/https?:\/\/[^\s"'<>]+/gi, (value) => {
