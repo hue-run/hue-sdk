@@ -548,6 +548,7 @@ describe("runtime installation and invocation", () => {
               "--config=/dev/null",
               "install",
               "--frozen-lockfile",
+              "--force",
               "--ignore-scripts",
             ]
           : ["ci", "--ignore-scripts", "--no-audit", "--no-fund"],
@@ -573,7 +574,14 @@ describe("runtime installation and invocation", () => {
     });
     expect(calls.map((command) => command.args)).toEqual([
       ["add", "--no-build", "--no-sync", "hue-run==0.2.2"],
-      ["sync", "--locked", "--no-build", "--no-install-project", "--no-default-groups"],
+      [
+        "sync",
+        "--locked",
+        "--reinstall",
+        "--no-build",
+        "--no-install-project",
+        "--no-default-groups",
+      ],
     ]);
     calls.length = 0;
     await installSetupRuntime(project, await planSetupApplication(project), async (command) => {

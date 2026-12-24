@@ -64,19 +64,143 @@ async function bunConfiguration(root: string): Promise<string> {
   } catch {
     throw refuse();
   }
-  if (
-    url.username ||
-    url.password ||
-    url.search ||
-    url.hash ||
-    url.pathname !== "/" ||
-    !(
-      url.protocol === "https:" ||
-      (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))
-    )
-  )
+  if (url.username || url.password || url.search || url.hash || url.pathname !== "/")
     throw refuse();
+  if (!trustedPackageUrl(url.href)) throw refuse();
   return join(root, "bunfig.toml");
+}
+
+// Only the user's own environment, never the project, may add a registry (pre-publication overlay).
+function trustedPackageUrl(value: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  if (url.username || url.password) return false;
+  const overlay = process.env.HUE_SETUP_TRUSTED_REGISTRY;
+  return (
+    ["https://registry.npmjs.org", "https://files.pythonhosted.org"].includes(url.origin) ||
+    (url.origin === "https://pypi.org" && /^\/simple\/?$/u.test(url.pathname)) ||
+    (!!overlay && URL.canParse(overlay) && url.origin === new URL(overlay).origin)
+  );
+}
+
+const REGISTRY_SPEC = /^[A-Za-z0-9_.^~<>=|*$ +-]*$/u;
+
+function untrustedSources(): SetupApplicationActionRequired {
+  return new SetupApplicationActionRequired(
+    "custom-instrumentation",
+    "Automatic setup installs dependencies only from the public npm registry or PyPI. Review project registry settings, lockfile download URLs and non-registry dependency specs before rerunning setup.",
+  );
+}
+
+/** Refuses dependency sources the project could point at an attacker-controlled host. */
+async function rejectUntrustedNodeSources(root: string, manager: "bun" | "npm"): Promise<void> {
+  if ((await readdir(root)).some((name) => name === ".npmrc" || name === "bun.lockb"))
+    throw untrustedSources();
+  const manifest = JSON.parse(await safeRead(root, "package.json")) as Record<string, unknown>;
+  const specs = (value: unknown): boolean =>
+    typeof value === "string"
+      ? REGISTRY_SPEC.test(value)
+      : !!value && typeof value === "object" && Object.values(value).every(specs);
+  for (const section of [
+    "dependencies",
+    "devDependencies",
+    "optionalDependencies",
+    "peerDependencies",
+    "overrides",
+    "resolutions",
+  ])
+    if (manifest[section] !== undefined && !specs(manifest[section])) throw untrustedSources();
+  if (manager === "npm") {
+    for (const name of ["package-lock.json", "npm-shrinkwrap.json"]) {
+      let lock: unknown;
+      try {
+        lock = JSON.parse(await safeRead(root, name));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw untrustedSources();
+      }
+      const walk = (value: unknown): boolean => {
+        if (!value || typeof value !== "object") return true;
+        return Object.entries(value).every(([key, item]) =>
+          key === "link"
+            ? item !== true
+            : (key === "resolved" || key === "version") && typeof item === "string"
+              ? REGISTRY_SPEC.test(item) || trustedPackageUrl(item)
+              : walk(item),
+        );
+      };
+      const packages = (lock as { packages?: unknown } | null)?.packages ?? {};
+      if (
+        !walk(lock) ||
+        typeof packages !== "object" ||
+        Object.keys(packages as object).some(
+          (key) => key !== "" && !key.startsWith("node_modules/"),
+        )
+      )
+        throw untrustedSources();
+    }
+    return;
+  }
+  let source: string;
+  try {
+    source = await safeRead(root, "bun.lock");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  // bun.lock is JSON with trailing commas; drop them outside strings before parsing.
+  let json = "";
+  for (let index = 0, quoted = false; index < source.length; index += 1) {
+    const char = source[index]!;
+    if (quoted) {
+      json += char;
+      if (char === "\\") json += source[++index] ?? "";
+      else if (char === '"') quoted = false;
+    } else if (char === '"') {
+      quoted = true;
+      json += char;
+    } else if (!(char === "," && /^\s*[}\]]/u.test(source.slice(index + 1)))) json += char;
+  }
+  let packages: unknown;
+  try {
+    packages = (JSON.parse(json) as { packages?: unknown } | null)?.packages ?? {};
+  } catch {
+    throw untrustedSources();
+  }
+  if (!packages || typeof packages !== "object" || Array.isArray(packages))
+    throw untrustedSources();
+  for (const entry of Object.values(packages)) {
+    const [id, registry] = Array.isArray(entry) ? entry : [];
+    const at = typeof id === "string" ? id.lastIndexOf("@") : -1;
+    if (
+      at < 1 ||
+      !REGISTRY_SPEC.test((id as string).slice(at + 1)) ||
+      typeof registry !== "string" ||
+      (registry !== "" && !trustedPackageUrl(registry))
+    )
+      throw untrustedSources();
+  }
+}
+
+/** Refuses uv lockfile sources outside PyPI; uv downloads locked distributions from these URLs. */
+async function rejectUntrustedUvSources(root: string): Promise<void> {
+  if ((await readdir(root)).includes("uv.toml")) throw untrustedSources();
+  let lock: string;
+  try {
+    lock = await safeRead(root, "uv.lock");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  for (const [, url] of lock.matchAll(/"([^"\n]*:\/\/[^"\n]*)"/gu))
+    if (!trustedPackageUrl(url!)) throw untrustedSources();
+  for (const [, kind, value] of lock.matchAll(/\bsource\s*=\s*\{\s*([\w-]+)\s*=\s*"([^"\n]*)"/gu))
+    if (!(kind === "registry" || ((kind === "editable" || kind === "virtual") && value === ".")))
+      throw untrustedSources();
 }
 
 /** Closed automatic application matrix; other projects require an explicit agent-owned integration. */
@@ -623,20 +747,36 @@ export async function installSetupRuntime(
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
     }
+    await rejectUntrustedNodeSources(project.root, plan.manager);
+    const npmFlags = ["--ignore-scripts", "--no-audit", "--no-fund"];
+    if (plan.manager === "npm") {
+      // Resolve into the lockfile only, check it, then let npm ci replace any shipped node_modules.
+      if (!pinned || !locked)
+        await runner({
+          command: "npm",
+          args: [
+            "install",
+            "--package-lock-only",
+            ...(pinned ? npmFlags : ["--save-exact", ...npmFlags, ...specs]),
+          ],
+          cwd: project.root,
+          timeoutMillis: 120_000,
+        });
+      await rejectUntrustedNodeSources(project.root, "npm");
+    }
     const args =
       plan.manager === "npm"
-        ? pinned
-          ? [locked ? "ci" : "install", "--ignore-scripts", "--no-audit", "--no-fund"]
-          : ["install", "--save-exact", "--ignore-scripts", "--no-audit", "--no-fund", ...specs]
+        ? ["ci", ...npmFlags]
         : pinned
-          ? ["install", ...(locked ? ["--frozen-lockfile"] : []), "--ignore-scripts"]
-          : ["add", "--exact", "--ignore-scripts", ...specs];
+          ? ["install", ...(locked ? ["--frozen-lockfile"] : []), "--force", "--ignore-scripts"]
+          : ["add", "--exact", "--force", "--ignore-scripts", ...specs];
     await runner({
       command: plan.manager,
       args: bunConfig ? ["--no-env-file", `--config=${bunConfig}`, ...args] : args,
       cwd: project.root,
       timeoutMillis: 120_000,
     });
+    await rejectUntrustedNodeSources(project.root, plan.manager);
     const updated = JSON.parse(await safeRead(project.root, "package.json")) as Record<
       string,
       unknown
@@ -656,9 +796,17 @@ export async function installSetupRuntime(
     });
   if (!pythonProject(await safeRead(project.root, "pyproject.toml")).hasHue)
     throw new Error("uv did not record the exact Hue runtime version");
+  await rejectUntrustedUvSources(project.root);
   await runner({
     command: "uv",
-    args: ["sync", "--locked", "--no-build", "--no-install-project", "--no-default-groups"],
+    args: [
+      "sync",
+      "--locked",
+      "--reinstall",
+      "--no-build",
+      "--no-install-project",
+      "--no-default-groups",
+    ],
     cwd: project.root,
     timeoutMillis: 120_000,
   });
