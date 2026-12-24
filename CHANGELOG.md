@@ -161,6 +161,13 @@ refuses to publish a version without a matching entry below.
   name and the checkpoint directory come from the script (`OPENAI_API_KEY=… node agent.js` gives
   `agent`). A command without such a word before its script keeps its key and checkpoint directory.
 
+#### Fixed
+
+- `hue login` writes the env file, and setup writes its `.hue` storage and ignore files, only inside
+  the directory that was there when the command first checked it. When another directory or a
+  symbolic link has replaced it since, the write is refused. `hue login` now reports a missing env
+  file directory before it asks for a key.
+
 ### [0.30.2] - 2026-11-13
 
 #### Added
