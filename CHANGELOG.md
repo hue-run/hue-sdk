@@ -2351,6 +2351,11 @@ No registry release is claimed until publication and registry acceptance complet
   of the project response after decompression and fail with `ProjectValidationError` past it. A
   larger or expanding body from the origin was previously read whole. The client asks only for
   gzip or deflate and refuses responses in any other content encoding.
+- `run_experiment` no longer reads the unread body of a target's `requests` status error
+  (`stream=True`) for an error `cause`; it records the error type from the status and takes the
+  cause from the `X-Hue-Diagnostic` header only. A large or unfinished 408, 429 or 5xx body from a
+  service the target called was previously read whole while the case was recorded, holding that
+  case's worker until the body ended.
 
 ### [0.16.3] - 2026-12-20
 
