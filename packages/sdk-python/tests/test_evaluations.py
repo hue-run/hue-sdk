@@ -27,6 +27,7 @@ import pytest
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
 )
+from test_failure import FailingService
 
 import hue_sdk.evals._json as json_module
 import hue_sdk.evals.runner as runner_module
@@ -1922,6 +1923,35 @@ def test_target_failures_are_recorded_by_what_stopped_the_case(
         # The message is sent only when result content is persisted; the type always is.
         assert body["error"] == {**expected, **({"message": str(error)} if persist else {})}
     finally:
+        arguments["hue"].shutdown()
+
+
+def test_an_unfinished_service_error_body_does_not_stall_later_cases(evaluation_receiver, tmp_path):
+    later = str(uuid4())
+    evaluation_receiver.extra_cases[later] = {}
+    service = FailingService(b"x" * (8 * 1024 * 1024), withhold=True)
+    calls: list[str] = []
+
+    def target(_inputs, context):
+        calls.append(context.item["id"])
+        if context.item["id"] == evaluation_receiver.case_id:
+            raise service.refusal()
+        return "ok"
+
+    arguments = options(evaluation_receiver, tmp_path, target, persist=False)
+    arguments["concurrency"] = 1
+    runner = Thread(target=run_experiment, kwargs=arguments, daemon=True)
+    try:
+        runner.start()
+        runner.join(15)
+        assert not runner.is_alive()
+        assert evaluation_receiver.complete_body["error"] == {"type": "ServiceRefused"}
+        assert calls == [evaluation_receiver.case_id, later]
+        assert evaluation_receiver.extra_cases[later]["complete_body"]["state"] == "succeeded"
+        assert not service.release.is_set()
+    finally:
+        service.close()
+        runner.join(10)
         arguments["hue"].shutdown()
 
 

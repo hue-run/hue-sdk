@@ -6,6 +6,9 @@ import asyncio
 import json
 import socket
 import sys
+import tracemalloc
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Event, Thread
 from types import SimpleNamespace
 
 import pytest
@@ -14,6 +17,7 @@ import requests
 from hue_sdk.environment import HueEnvironmentError, WorldCreationError
 from hue_sdk.evals import HueApiError
 from hue_sdk.evals._failure import error_cause, error_type
+from hue_sdk.evals.runner import _typed_error
 
 
 # The shapes of httpx, openai and anthropic errors, recognized by class name as the runner does.
@@ -376,3 +380,130 @@ def test_an_answer_naming_no_diagnostic_or_no_token_has_no_cause():
     assert error_cause(GatewayStatusError(_Unread())) is None
     assert error_cause(text_raises) is None
     assert error_cause(ConnectionResetError("reset")) is None
+
+
+MIB = 1024 * 1024
+
+
+class FailingService:
+    """A loopback service that answers 500 with ``body``, or with its first 64 bytes and then
+    nothing more until closed (``withhold``)."""
+
+    def __init__(self, body: bytes, *, withhold: bool = False) -> None:
+        self.body = body
+        self.withhold = withhold
+        self.sent = 0
+        self.holding = Event()
+        self.release = Event()
+        self._connection: socket.socket | None = None
+        service = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self) -> None:
+                service._connection = self.connection
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(service.body)))
+                self.end_headers()
+                end = 64 if service.withhold else len(service.body)
+                try:
+                    for start in range(0, end, 4096):
+                        block = service.body[start : min(start + 4096, end)]
+                        self.wfile.write(block)
+                        self.wfile.flush()
+                        service.sent += len(block)
+                except OSError:
+                    return
+                if service.withhold:
+                    service.holding.set()
+                    service.release.wait()
+                    self.close_connection = True
+
+            def log_message(self, *_args: object) -> None:
+                return
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._thread = Thread(
+            target=self._server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
+        self._thread.start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self._server.server_port}"
+
+    def refusal(self, *, stream: bool = True) -> requests.HTTPError:
+        """The error requests' ``raise_for_status`` raises, before a streamed body is read."""
+        session = requests.Session()
+        session.trust_env = False
+        try:
+            session.get(self.url, stream=stream, timeout=None).raise_for_status()
+        except requests.HTTPError as error:
+            return error
+        raise AssertionError("the service did not refuse")
+
+    def close(self) -> None:
+        self.release.set()
+        if self._connection is not None:
+            try:
+                self._connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(5)
+
+
+def test_a_streamed_refusal_body_is_left_unread():
+    service = FailingService(b"x" * (8 * MIB))
+    try:
+        error = service.refusal()
+        tracemalloc.start()
+        try:
+            typed = _typed_error(error, False)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+    finally:
+        service.close()
+    assert typed == {"type": "ServiceRefused"}
+    assert service.sent < MIB
+    assert peak < MIB
+
+
+def test_an_unfinished_refusal_body_does_not_block_classification():
+    service = FailingService(b"x" * (8 * MIB), withhold=True)
+    outcome: dict[str, object] = {}
+    worker: Thread | None = None
+    try:
+        error = service.refusal()
+        assert service.holding.wait(5)
+        worker = Thread(target=lambda: outcome.update(typed=_typed_error(error, False)))
+        worker.start()
+        worker.join(5)
+        assert not worker.is_alive()
+        assert outcome["typed"] == {"type": "ServiceRefused"}
+        assert not service.release.is_set()
+    finally:
+        service.close()
+        if worker is not None:
+            worker.join(5)
+
+
+def test_a_refusal_body_requests_already_read_names_the_cause_up_to_the_bound():
+    named = json.dumps({"diagnostic": "gateway_failure"}).encode()
+    service = FailingService(named)
+    try:
+        assert error_cause(service.refusal(stream=False)) == "gateway_failure"
+        # A streamed body would name it too, but is never read for it.
+        assert error_cause(service.refusal()) is None
+    finally:
+        service.close()
+    oversized = FailingService(b'{"diagnostic": "gateway_failure", "pad": "' + b"x" * 8192 + b'"}')
+    try:
+        assert error_cause(oversized.refusal(stream=False)) is None
+    finally:
+        oversized.close()

@@ -194,7 +194,10 @@ def _body_diagnostic(body: object) -> str | None:
     """The ``diagnostic`` a JSON body names: a dict's, or the object a string carries from its
     first brace."""
     if isinstance(body, (bytes, bytearray)):
-        body = body.decode("utf-8", "replace")
+        start = body.find(b"{")
+        if start < 0 or len(body) - start > _MAX_BODY:
+            return None
+        body = body[start:].decode("utf-8", "replace")
     if isinstance(body, str):
         start = body.find("{")
         if start < 0 or len(body) - start > _MAX_BODY:
@@ -216,10 +219,22 @@ def _body_diagnostic(body: object) -> str | None:
     return None
 
 
+def _held_body(response: object) -> object:
+    """A response's body only when its client already holds it. A requests body left unread
+    (``stream=True``) is still on the socket, and its ``text`` would read the whole of it with no
+    bound or deadline, so it is not read; httpx refuses ``text`` on an unread body itself."""
+    if getattr(response, "_content_consumed", None) is False:
+        return None
+    content = getattr(response, "_content", None)
+    if isinstance(content, (bytes, bytearray)):
+        return content
+    return getattr(response, "text", None)
+
+
 def _diagnostic_of(error: BaseException) -> str | None:
     """The diagnostic one error carries: the one it names itself (Hue's own clients read the
     header into ``diagnostic``), else the header on its ``headers`` or its ``response``'s, else
-    the body on its ``body`` or its ``response``'s text."""
+    the body on its ``body`` or the one its ``response`` already holds."""
     named = getattr(error, "diagnostic", None)
     if isinstance(named, str):
         return named
@@ -231,7 +246,7 @@ def _diagnostic_of(error: BaseException) -> str | None:
         return from_header
     from_body = _body_diagnostic(getattr(error, "body", None))
     if from_body is None and response is not None:
-        from_body = _body_diagnostic(getattr(response, "text", None))
+        from_body = _body_diagnostic(_held_body(response))
     return from_body
 
 
