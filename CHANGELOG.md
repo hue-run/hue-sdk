@@ -8,6 +8,15 @@ refuses to publish a version without a matching entry below.
 
 ## @hue-run/sdk (TypeScript)
 
+### Unreleased
+
+#### Fixed
+
+- `hue setup` for Express serves only the one authenticated setup connection and starts no other
+  listener. The generated bootstrap previously also started the application on a random loopback
+  port, where any local process could call its routes while setup ran and could write the
+  evidence that setup records for the instrumented request.
+
 ### [0.32.3] - 2026-12-20
 
 #### Fixed
