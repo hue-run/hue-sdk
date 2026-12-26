@@ -81,7 +81,7 @@ Node/Bun entrypoint without executing it; Node-unsupported TypeScript syntax is 
 
 During this setup-owned invocation only, a bounded server-first proof authenticates the retained
 loopback connection. HTTP uses that exact socket once, with no redirect, redial or retry. Express
-uses a private inner listener and a one-connection forwarding listener; Flask uses its standard
+serves only that one accepted connection and opens no other listener; Flask uses its standard
 request-handler seam. The per-attempt secret stays in memory/private child transport, never in
 events, checkpoints or receipts. Ordinary app starts have no handshake and retain their original
 listener behavior. This prevents accidental requests to an unrelated listener, not access by

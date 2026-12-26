@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createServer, request as httpRequest } from "node:http";
+import { readFileSync } from "node:fs";
 import {
   chmod,
   lstat,
@@ -21,8 +23,10 @@ import {
   wireSetupApplication,
   type SetupCommand,
 } from "../src/setup/application.js";
+import { configureSetupProject } from "../src/setup/configure.js";
 import { detectSetupProject } from "../src/setup/detect.js";
 import { FileSetupInstallationStore } from "../src/setup/installation.js";
+import { sdkVersion } from "../src/version.js";
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -35,6 +39,18 @@ async function directory(): Promise<string> {
   const path = await mkdtemp(join(tmpdir(), "hue-application-security-"));
   directories.push(path);
   return path;
+}
+
+function loopbackListeners(): Set<number> {
+  const ports = new Set<number>();
+  for (const line of readFileSync("/proc/net/tcp", "utf8").split("\n").slice(1)) {
+    const fields = line.trim().split(/\s+/);
+    if (fields.length < 4 || fields[3] !== "0A") continue;
+    const [address, portHex] = fields[1]!.split(":");
+    if (address !== "0100007F" || !portHex) continue;
+    ports.add(Number.parseInt(portHex, 16));
+  }
+  return ports;
 }
 
 const expressSource = (route = "/") =>
@@ -607,6 +623,153 @@ describe("runtime installation and invocation", () => {
       expect(await readFile(join(root, "pyproject.toml"), "utf8")).toBe(manifest);
     }
   });
+
+  test("an unauthenticated local request cannot run the instrumented route or supply its evidence", async () => {
+    const root = await directory();
+    const vendor = await directory();
+    const installed = spawnSync(
+      "npm",
+      [
+        "install",
+        "express@5.1.0",
+        "--prefix",
+        vendor,
+        "--no-fund",
+        "--no-audit",
+        "--ignore-scripts",
+      ],
+      { encoding: "utf8", timeout: 60_000 },
+    );
+    expect(installed.status).toBe(0);
+    const modules = join(root, "node_modules");
+    await symlink(join(vendor, "node_modules"), modules);
+    const sdk = fileURLToPath(new URL("..", import.meta.url));
+    await mkdir(join(modules, "@hue-run"));
+    await symlink(sdk, join(modules, "@hue-run", "sdk"));
+    await symlink(join(sdk, "node_modules", "@opentelemetry"), join(modules, "@opentelemetry"));
+    await mkdir(join(root, "src"));
+    await writeFile(
+      join(root, "package.json"),
+      JSON.stringify({
+        private: true,
+        type: "module",
+        scripts: { start: "node src/server.mjs" },
+        dependencies: {
+          express: "5.1.0",
+          "@hue-run/sdk": sdkVersion,
+          "@opentelemetry/api": "1.9.1",
+          "@opentelemetry/context-async-hooks": "2.11.0",
+        },
+      }),
+    );
+    await writeFile(join(root, "package-lock.json"), "{}\n");
+    const requests = join(root, "requests.log");
+    await writeFile(
+      join(root, "src", "server.mjs"),
+      `import { appendFileSync } from "node:fs";\nimport { trace } from "@opentelemetry/api";\nimport express from "express";\nconst app = express();\napp.get("/", (request, response) => {\n  const active = trace.getActiveSpan();\n  const context = active ? active.spanContext() : undefined;\n  appendFileSync(${JSON.stringify(requests)}, JSON.stringify({ url: request.url, traceId: context ? context.traceId : "" }) + "\\n");\n  if (request.url === "/") { setTimeout(() => response.end("business"), 1000); return; }\n  response.end("business");\n});\napp.listen(Number(process.env.PORT), "127.0.0.1");\n`,
+    );
+    const project = await detectSetupProject(root);
+    const plan = await planSetupApplication(project);
+    const receiver = createServer((incoming, outgoing) => {
+      incoming.resume();
+      incoming.on("end", () => {
+        outgoing.writeHead(200, { "content-type": "application/x-protobuf" });
+        outgoing.end();
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      receiver.once("error", reject);
+      receiver.listen(0, "127.0.0.1", resolve);
+    });
+    const receiverPort = (receiver.address() as { port: number }).port;
+    const store = new FileSetupInstallationStore(root, `http://127.0.0.1:${receiverPort}`);
+    const record = await store.loadOrCreate();
+    record.credential = {
+      apiKey: `hue_setup_test_setup-${"a".repeat(24)}_${"s".repeat(43)}`,
+      keyId: `setup-${"a".repeat(24)}`,
+      version: 0,
+      kind: "anonymous_trial",
+      capabilities: ["setup_telemetry_write"],
+    };
+    await store.save(record);
+    await configureSetupProject(store, record, project);
+    await wireSetupApplication(store, record, plan);
+    const setupPort = await new Promise<number>((resolve, reject) => {
+      const held = createServer();
+      held.once("error", reject);
+      held.listen(0, "127.0.0.1", () => {
+        const address = held.address();
+        held.close(() => resolve(typeof address === "object" && address ? address.port : 0));
+      });
+    });
+    const baseline = loopbackListeners();
+    let stop = false;
+    const probing = (async () => {
+      const reached = new Set<number>();
+      while (!stop) {
+        for (const port of loopbackListeners()) {
+          if (
+            baseline.has(port) ||
+            port === setupPort ||
+            port === receiverPort ||
+            reached.has(port)
+          )
+            continue;
+          const status = await new Promise<number>((resolve) => {
+            const outgoing = httpRequest(
+              {
+                hostname: "127.0.0.1",
+                port,
+                path: "/?untrusted=1",
+                method: "GET",
+                timeout: 2000,
+              },
+              (response) => {
+                response.resume();
+                response.on("end", () => resolve(response.statusCode ?? 0));
+              },
+            );
+            outgoing.on("error", () => resolve(0));
+            outgoing.on("timeout", () => {
+              outgoing.destroy();
+              resolve(0);
+            });
+            outgoing.end();
+          });
+          if (status === 200) reached.add(port);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    })();
+    try {
+      const evidence = await exerciseSetupApplication(store, record, plan, undefined, {
+        readinessMillis: 5000,
+        requestMillis: 8000,
+        evidenceMillis: 5000,
+        port: setupPort,
+      });
+      const seen = (await readFile(requests, "utf8"))
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { url: string; traceId: string });
+      const owned = seen.find((item) => item.url === "/");
+      expect({
+        urls: seen.map((item) => item.url),
+        storedTraceIsAuthenticatedRequest:
+          Boolean(owned?.traceId) && evidence.traceId === owned?.traceId,
+        source: evidence.source,
+      }).toEqual({
+        urls: ["/"],
+        storedTraceIsAuthenticatedRequest: true,
+        source: "existing-application-request",
+      });
+    } finally {
+      stop = true;
+      await probing;
+      await new Promise<void>((resolve) => receiver.close(() => resolve()));
+    }
+  }, 30_000);
 
   test("unowned Bun listener receives no business request and cannot be retried", async () => {
     const root = await expressProject({ bun: true });

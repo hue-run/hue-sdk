@@ -111,7 +111,8 @@ function typescriptConfig(store: FileSetupInstallationStore): string {
 import { closeSync, constants, fsyncSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createHmac } from "node:crypto";
-import { createServer, createConnection } from "node:net";
+import { createServer } from "node:net";
+import { createServer as createHttpServer } from "node:http";
 import { createHue } from "@hue-run/sdk";
 import { context, createContextKey, ROOT_CONTEXT, SpanKind } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
@@ -163,35 +164,25 @@ function installOwnedListener(app) {
   delete process.env.HUE_SETUP_SOCKET_PROOF;
   if (proof === undefined) return;
   if (!/^[A-Za-z0-9_-]{43}$/u.test(proof)) throw new Error("Invalid setup invocation");
-  const original = app.listen;
   app.listen = function (port, host) {
     if ((host !== undefined && host !== "127.0.0.1") || arguments.length > 2)
       throw new Error("Unsupported setup listener ownership");
-    const inner = original.call(app, 0, "127.0.0.1");
-    let accepted = false;
-    const sockets = new Set();
+    // The app never listens itself: it serves only the one connection handed over below.
+    const inner = createHttpServer(app);
+    let accepted;
     const outer = createServer((socket) => {
-      if (accepted || !inner.listening) { socket.destroy(); return; }
-      accepted = true;
-      sockets.add(socket);
-      const upstream = createConnection({ host: "127.0.0.1", port: inner.address().port });
-      sockets.add(upstream);
-      const close = () => { socket.destroy(); upstream.destroy(); sockets.delete(socket); sockets.delete(upstream); };
-      socket.on("error", close); upstream.on("error", close);
-      socket.on("close", close); upstream.on("close", close);
-      socket.setTimeout(15000, close); upstream.setTimeout(15000, close);
-      upstream.once("connect", () => {
-        if (!inner.listening || socket.destroyed) { close(); return; }
-        const digest = createHmac("sha256", Buffer.from(proof, "base64url"))
-          .update("hue-setup-owned-v1\\0" + socket.localPort + "\\0" + socket.remotePort).digest("base64url");
-        socket.write("Hue-setup-owned:" + digest + "\\n");
-        socket.pipe(upstream); upstream.pipe(socket);
-      });
+      if (accepted) { socket.destroy(); return; }
+      accepted = socket;
+      socket.on("error", () => socket.destroy());
+      socket.setTimeout(15000, () => socket.destroy());
+      const digest = createHmac("sha256", Buffer.from(proof, "base64url"))
+        .update("hue-setup-owned-v1\\0" + socket.localPort + "\\0" + socket.remotePort).digest("base64url");
+      socket.write("Hue-setup-owned:" + digest + "\\n");
+      inner.emit("connection", socket);
     });
-    const close = () => { for (const socket of sockets) socket.destroy(); inner.close(); };
+    const close = () => accepted?.destroy();
     outer.on("error", close); outer.on("close", close);
-    inner.on("error", () => outer.close());
-    inner.once("listening", () => outer.listen(Number(port), "127.0.0.1"));
+    outer.listen(Number(port), "127.0.0.1");
     return outer;
   };
 }
