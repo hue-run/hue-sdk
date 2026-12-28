@@ -47,6 +47,7 @@ from ._blobs import (
     place_spans,
     upload_budget_seconds,
 )
+from ._http_compression import ACCEPT_ENCODING, bounded_encoding
 from ._inline_files import is_media_name
 from ._limits import BATCH_TARGET_BYTES as BATCH_TARGET_BYTES
 from ._limits import DROPPED_RECORDS_KEY as DROPPED_RECORDS_KEY
@@ -76,7 +77,6 @@ PENDING_PARENT_KEY = "hue.pending_parent_id"
 # Every trace acknowledgement from a receiver that accepts placeholders carries this header
 # set to "1". Without it the receiver predates them and rejects each one (end time 0).
 PLACEHOLDERS_HEADER = "Hue-Pending-Spans"
-_BOUNDED_ENCODINGS = frozenset({"", "identity", "gzip", "x-gzip", "deflate"})
 
 
 def reject_positional_api_key(base_url: object) -> None:
@@ -201,7 +201,7 @@ class SafeSession(requests.Session):
         limits: AdvertisedLimits | None = None,
     ) -> None:
         super().__init__()
-        self.headers["Accept-Encoding"] = "gzip, deflate"
+        self.headers["Accept-Encoding"] = ACCEPT_ENCODING
         self.signal = signal
         self._request_lock = Lock()
         self.placeholders = 0
@@ -351,10 +351,7 @@ class SafeSession(requests.Session):
                     self.limits.adopt(response.headers)
                 except Exception:
                     pass  # Reading advertised limits never fails the request.
-            # urllib3 bounds gzip and deflate output per read; its brotli decoder can expand a
-            # whole body before the first chunk is returned.
-            encoding = response.headers.get("Content-Encoding", "")
-            if not {e.strip().lower() for e in encoding.split(",")} <= _BOUNDED_ENCODINGS:
+            if not bounded_encoding(response.headers):
                 response.close()
                 raise requests.RequestException("Hue response uses an unsupported encoding.")
             if bounded:

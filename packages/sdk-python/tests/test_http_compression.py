@@ -7,7 +7,21 @@ import zlib
 import brotli
 import pytest
 
-from hue_sdk._http_compression import decode_body
+from hue_sdk._http_compression import bounded_encoding, decode_body
+
+
+@pytest.mark.parametrize(
+    "header", [None, "", "identity", "gzip", "X-Gzip", "deflate", "gzip, deflate"]
+)
+def test_bounded_encoding_accepts_codings_urllib3_decodes_per_read(header):
+    assert bounded_encoding({} if header is None else {"Content-Encoding": header})
+
+
+@pytest.mark.parametrize(
+    "header", ["br", " BR ", "gzip, br", "br, gzip", "identity,br", "zstd", "x-custom"]
+)
+def test_bounded_encoding_refuses_other_codings(header):
+    assert not bounded_encoding({"Content-Encoding": header})
 
 
 @pytest.mark.parametrize(

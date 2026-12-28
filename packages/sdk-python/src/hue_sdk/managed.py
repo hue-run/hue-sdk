@@ -21,6 +21,7 @@ from opentelemetry import trace
 from opentelemetry.context import Context
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
+from ._http_compression import ACCEPT_ENCODING, bounded_encoding
 from ._inline_files import is_media_content_type
 from ._otel_compat import suppress_instrumentation
 from .evals._json import MISSING, encode, json_value, uuid
@@ -410,6 +411,7 @@ class _InvocationApi:
                     path if upload else self._url + path,
                     data=data,
                     headers={
+                        "Accept-Encoding": ACCEPT_ENCODING,
                         **({} if upload else {"Authorization": f"Bearer {self._token}"}),
                         **({"Content-Type": content_type} if content_type else {}),
                         **(upload_headers or {}),
@@ -423,8 +425,9 @@ class _InvocationApi:
                             raise _PermanentError()
                         raise OSError()
                     declared = response.headers.get("Content-Length")
-                    if declared is not None and (
-                        not declared.isdecimal() or int(declared) > maximum
+                    if not bounded_encoding(response.headers) or (
+                        declared is not None
+                        and (not declared.isdecimal() or int(declared) > maximum)
                     ):
                         raise _PermanentError()
                     chunks = []

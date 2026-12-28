@@ -32,6 +32,7 @@ import requests
 from opentelemetry.context import attach, detach
 
 from ._attachment import PathFile, file_source
+from ._http_compression import ACCEPT_ENCODING, bounded_encoding
 from ._inline_files import (
     INLINE_FILE_LIMIT,
     INLINE_FILE_TEXT_PER_RECORD,
@@ -769,6 +770,8 @@ class _Reply:
         self.headers = response.headers
         content = bytearray()
         try:
+            if not bounded_encoding(response.headers):
+                raise requests.RequestException("The reply uses an unsupported encoding.")
             # Hue's answers and the store's are small; a larger body is not read past ``limit``.
             for chunk in response.iter_content(chunk_size=1):
                 if monotonic() >= deadline:
@@ -1215,7 +1218,7 @@ class BlobUploader:
                 response = session.request(
                     method,
                     url,
-                    headers=dict(headers),
+                    headers={"Accept-Encoding": ACCEPT_ENCODING, **headers},
                     data=body,
                     auth=_no_auth,
                     timeout=(min(remaining, self._timeout), min(remaining, self._timeout)),
