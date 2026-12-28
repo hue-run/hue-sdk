@@ -4,9 +4,21 @@ from __future__ import annotations
 
 import re
 import zlib
+from collections.abc import Mapping
 
 MAX_ENCODING_LAYERS = 8
 MAX_GZIP_MEMBERS = 16
+# requests advertises br (and zstd) once their packages import; the SDK's own requests must not.
+ACCEPT_ENCODING = "gzip, deflate"
+_BOUNDED_ENCODINGS = frozenset({"", "identity", "gzip", "x-gzip", "deflate"})
+
+
+def bounded_encoding(headers: Mapping[str, str]) -> bool:
+    """Whether urllib3 decodes a response's body within each read's size. It bounds gzip and
+    deflate output per read; its brotli and zstd decoders can expand a whole body before the
+    first chunk is returned, ahead of any cap the reader applies."""
+    encodings = headers.get("Content-Encoding", "").split(",")
+    return {value.strip().lower() for value in encodings} <= _BOUNDED_ENCODINGS
 
 
 def content_encodings(header: str) -> tuple[str, ...]:

@@ -18,6 +18,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.connectionpool import ConnectionPool
 
+from .._http_compression import ACCEPT_ENCODING, bounded_encoding
 from .._otel_compat import suppress_instrumentation
 from ..evals._json import MISSING, encode, json_value, uuid
 from ..transport import DEFAULT_BASE_URL, normalize_base_url, reject_positional_api_key
@@ -268,7 +269,7 @@ class WorldClient:
             raise ValueError("timeout_seconds must be positive and finite.")
         if type(max_attempts) is not int or not 1 <= max_attempts <= 10:
             raise ValueError("max_attempts must be 1–10.")
-        self._headers = {"Authorization": f"Bearer {api_key}"}
+        self._headers = {"Authorization": f"Bearer {api_key}", "Accept-Encoding": ACCEPT_ENCODING}
         if project_id is not None:
             self._headers["X-Hue-Project"] = uuid(project_id)
         self._timeout = timeout_seconds
@@ -450,7 +451,11 @@ class WorldClient:
                     if not 200 <= response.status_code < 300:
                         diagnostic = _diagnostic(response)
                         preparation = None
-                        if response.status_code == 503 and diagnostic in PREPARATION_DIAGNOSTICS:
+                        if (
+                            response.status_code == 503
+                            and diagnostic in PREPARATION_DIAGNOSTICS
+                            and bounded_encoding(response.headers)
+                        ):
                             try:
                                 error_chunks: list[bytes] = []
                                 error_bytes = 0
@@ -476,6 +481,8 @@ class WorldClient:
                         raise HueEnvironmentError(
                             response.status_code, _retry_after(response), diagnostic, preparation
                         )
+                    if not bounded_encoding(response.headers):
+                        raise HueEnvironmentError()
                     chunks: list[bytes] = []
                     size = 0
                     for chunk in response.iter_content(chunk_size=8192):

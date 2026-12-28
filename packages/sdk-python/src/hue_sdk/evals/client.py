@@ -10,6 +10,7 @@ from urllib.parse import quote, urlencode
 
 import requests
 
+from .._http_compression import ACCEPT_ENCODING, bounded_encoding
 from .._otel_compat import suppress_instrumentation
 from ..transport import DEFAULT_BASE_URL, normalize_base_url, reject_positional_api_key
 from . import _invocations
@@ -310,7 +311,11 @@ class EvaluationClient:
         ):
             raise ValueError("max_attempts must be 1–10.")
         # Runner-facing reads of a case pinned to a World model reference require the header.
-        self._headers = {"Authorization": f"Bearer {api_key}", "X-Hue-World-Reference": "1"}
+        self._headers = {
+            "Authorization": f"Bearer {api_key}",
+            "X-Hue-World-Reference": "1",
+            "Accept-Encoding": ACCEPT_ENCODING,
+        }
         self._timeout = timeout_seconds
         self._max_attempts = max_attempts
         # Recorded media read back by digest: one file (``fetch``) or every digest part of a
@@ -478,6 +483,8 @@ class EvaluationClient:
                                 _retry_after_seconds(response),
                                 _diagnostic_of(response),
                             )
+                        if not bounded_encoding(response.headers):
+                            raise HueApiError(reason="malformed_response")
                         chunks: list[bytes] = []
                         size = 0
                         for chunk in response.iter_content(chunk_size=8192):
@@ -1206,6 +1213,8 @@ class EvaluationClient:
                     if delay is None:
                         if not 200 <= response.status_code < 300:
                             raise HueApiError(response.status_code, _retry_after_seconds(response))
+                        if not bounded_encoding(response.headers):
+                            raise HueApiError(reason="malformed_response")
                         data = bytearray()
                         for chunk in response.iter_content(chunk_size=65536):
                             data += chunk

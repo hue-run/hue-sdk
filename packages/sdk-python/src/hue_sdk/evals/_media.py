@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 import requests
 import urllib3
 
+from .._http_compression import ACCEPT_ENCODING, bounded_encoding
 from .._inline_files import loads_message
 from .._otel_compat import suppress_instrumentation
 
@@ -217,6 +218,8 @@ def _answer(response: requests.Response) -> Any:
     while the answer is read raises ``requests.RequestException``, as one that fails before it
     does: the caller asks once more. An answer past the bound is refused even when its connection
     then fails, as the TypeScript SDK refuses it."""
+    if not bounded_encoding(response.headers):
+        return None
     chunks: list[bytes] = []
     size = 0
     try:
@@ -452,6 +455,7 @@ class MediaClient:
         try:
             with requests.get(
                 grant.url,
+                headers={"Accept-Encoding": ACCEPT_ENCODING},
                 auth=_no_auth,
                 # A read timeout bounds each wait for bytes, not the whole download.
                 timeout=max(self._timeout, _MIN_DOWNLOAD_IDLE_SECONDS),
@@ -460,6 +464,8 @@ class MediaClient:
             ) as response:
                 if not 200 <= response.status_code < 300:
                     raise MediaFetchError("failed", response.status_code)
+                if not bounded_encoding(response.headers):
+                    raise MediaFetchError("failed")
                 for chunk in response.iter_content(chunk_size=65536):
                     if len(data) + len(chunk) > grant.size:
                         raise MediaFetchError("digest_mismatch")

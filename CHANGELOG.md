@@ -2360,6 +2360,10 @@ No registry release is claimed until publication and registry acceptance complet
   of the project response after decompression and fail with `ProjectValidationError` past it. A
   larger or expanding body from the origin was previously read whole. The client asks only for
   gzip or deflate and refuses responses in any other content encoding.
+- `EvaluationClient` (including artifact downloads and `client.media`), `WorldClient`, managed
+  targets and blob uploads ask only for gzip or deflate and refuse a response body in any other
+  content encoding. With Brotli installed, a small `br` body from the origin or a storage URL it
+  returned was previously expanded whole before the client's size cap applied.
 - `run_experiment` no longer reads the unread body of a target's `requests` status error
   (`stream=True`) for an error `cause`; it records the error type from the status and takes the
   cause from the `X-Hue-Diagnostic` header only. A large or unfinished 408, 429 or 5xx body from a
