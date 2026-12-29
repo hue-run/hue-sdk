@@ -239,6 +239,53 @@ describe("default outbound HTTP capture", () => {
     },
   );
 
+  test("removes a trace-import authorization from bodies and client URL paths", async () => {
+    const importAuthorization = `hue_it_${"a".repeat(43)}`;
+    const endpoint = receiver();
+    const target = provider();
+    const origin = new URL(target.url).origin;
+    const hue = createHue({
+      apiKey,
+      baseUrl: endpoint.url,
+      serviceName: "http-import-authorization",
+      liveSpans: false,
+    });
+    try {
+      const responses = [
+        await fetch(target.url, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            detail: `continue with ${importAuthorization}`,
+            link: `https://imports.example.test/jobs/${importAuthorization}/status`,
+          }),
+        }),
+        await fetch(target.url, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ message: importAuthorization }),
+        }),
+        await fetch(`${origin}/imports/${importAuthorization}/status`),
+      ];
+      for (const response of responses) await response.json();
+      await hue.flush();
+      const records = endpoint.accepted().filter((span) => attr(span, "http.request.method"));
+      expect(records).toHaveLength(3);
+      expect(
+        records.some((span) =>
+          attr(span, "url.full")?.stringValue?.startsWith(`${origin}/imports/`),
+        ),
+      ).toBe(true);
+      const wire = JSON.stringify(records);
+      expect(wire).toContain("continue with");
+      expect(wire).not.toContain(importAuthorization);
+    } finally {
+      await hue.shutdownSafe();
+      await target.server.stop(true);
+      await endpoint.server.stop(true);
+    }
+  });
+
   test.each([true, false])("rejects invalid HTTP options even when enabled=%p", (enabled) => {
     for (const key of ["captureHttp", "captureHttpBodies"]) {
       expect(() =>

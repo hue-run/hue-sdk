@@ -16,6 +16,9 @@ refuses to publish a version without a matching entry below.
   listener. The generated bootstrap previously also started the application on a random loopback
   port, where any local process could call its routes while setup ran and could write the
   evidence that setup records for the instrumented request.
+- The telemetry credential scrubber removes `hue_it_` trace-import authorizations from captured
+  HTTP bodies, client-span URL paths and provider error text. They were previously exported
+  unless they sat under a credential-named key.
 
 ### [0.32.3] - 2026-12-20
 
@@ -2356,6 +2359,8 @@ No registry release is claimed until publication and registry acceptance complet
 
 #### Fixed
 
+- The telemetry credential scrubber removes `hue_it_` trace-import authorizations, as the
+  TypeScript SDK does. They were previously exported unless they sat under a credential-named key.
 - `Hue.validate_project`, and `verify_trace` and `run_experiment` through it, read at most 64 KiB
   of the project response after decompression and fail with `ProjectValidationError` past it. A
   larger or expanding body from the origin was previously read whole. The client asks only for

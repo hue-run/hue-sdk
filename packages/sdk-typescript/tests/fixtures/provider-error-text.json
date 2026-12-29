@@ -369,6 +369,10 @@
       "expected": "[redacted] [redacted] [redacted]"
     },
     {
+      "input": "import refused hue_it_synthetic-import, retry with https://mcp.example.test/imports/hue_it_synthetic-import/status",
+      "expected": "import refused [redacted], retry with https://mcp.example.test/imports/[redacted]"
+    },
+    {
       "input": "xoxe-1-synthetic-slack-refresh GOCSPX-synthetic-google-secret",
       "expected": "[redacted] [redacted]"
     },
