@@ -29,6 +29,8 @@ from hue_sdk._otel_compat import export_context, instrumentation_suppressed
 
 PAYLOAD = {"ok": True, "items": [{"id": "synthetic-item", "text": "héllo"}]}
 BODY = json.dumps(PAYLOAD, ensure_ascii=False).encode()
+# The shape of a trace-import authorization: ``hue_it_`` and 43 token characters.
+IMPORT_AUTHORIZATION = "hue_it_" + "a" * 43
 HTTPX_TRANSPORTS = ("httpx", "httpx-async", "httpx2", "httpx2-async")
 TRANSPORTS = ("requests", *HTTPX_TRANSPORTS, "urllib", "aiohttp", "httplib2", "urllib3")
 
@@ -1784,3 +1786,24 @@ assert errors == []
 assert imported[0].__name__ == 'httplib2'
 """
     subprocess.run([sys.executable, "-c", script, receiver.url], check=True, timeout=20)
+
+
+def test_an_import_authorization_in_a_response_body_is_redacted(receiver, app):
+    note = "synthetic-visible-note"
+    app.body = json.dumps(
+        {
+            "message": f"upload failed: {IMPORT_AUTHORIZATION}",
+            "error": IMPORT_AUTHORIZATION,
+            "note": note,
+        }
+    ).encode()
+    with Hue(receiver.url, "synthetic-http-key", live_spans=False) as hue:
+        assert hue.capture_http_bodies
+        response = requests.post(app.url + "/reply", json={"user_id": "synthetic-user"})
+        assert IMPORT_AUTHORIZATION in response.text
+        assert hue.force_flush()
+    (span,) = http_spans(receiver)
+    output = json.loads(attributes(span)["output.value"])
+    assert output == {"message": "upload failed: [redacted]", "error": "[redacted]", "note": note}
+    payload = b"".join(body for path, _, body in receiver.requests if path.endswith("/traces"))
+    assert IMPORT_AUTHORIZATION.encode() not in payload

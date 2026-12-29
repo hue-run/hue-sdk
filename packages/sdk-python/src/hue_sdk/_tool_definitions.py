@@ -171,10 +171,11 @@ _CREDENTIAL_NAME_MARK = re.compile(":|%3[ad]|bearer|basic|token", re.IGNORECASE 
 # Where a word starts: after a character that is not a word character, or after a JSON escape
 # (``\n``, ``\t``, ``\u0022``) or ``%`` escape, which ends in one.
 _WORD_START = r"(?:(?<![a-z0-9_])|(?<=\\[bfnrt])|(?<=\\u[0-9a-f]{4})|(?<=%[0-9a-f]{2}))"
-# Hue's API, MCP, world, attempt, simulation, setup, install, invocation, OAuth and other tokens,
-# and OpenAI and Anthropic (``sk-``), Stripe, Slack, Google OAuth, GitHub and GitLab ones.
+# Hue's API, MCP, world, attempt, simulation, setup, install, invocation, trace-import, OAuth and
+# other tokens, and OpenAI and Anthropic (``sk-``), Stripe, Slack, Google OAuth, GitHub and GitLab
+# ones.
 _TOKEN_PREFIX = (
-    r"(?:hue_(?:sk|mcp|world|attempt|sim|setup|install|inv|at|rt|oauth|ss|vt)_|sk-"
+    r"(?:hue_(?:sk|mcp|world|attempt|sim|setup|install|inv|it|at|rt|oauth|ss|vt)_|sk-"
     r"|[rs]k_(?:live|test)_|xox[abcdeoprs]-|xapp-|ya29\.|gocspx-|gh[opsur]_|github_pat_|glpat-)"
 )
 # A credential its own prefix identifies wherever a word starts, ``%`` escapes included. At the
