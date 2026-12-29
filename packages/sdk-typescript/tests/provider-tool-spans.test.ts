@@ -179,6 +179,41 @@ describe("provider tool spans", () => {
     expect(metadata.raw).not.toContain("Upstream rejected");
   });
 
+  test("a failed MCP call does not export a trace-import authorization in the provider error", async () => {
+    const importAuthorization = `hue_it_${"a".repeat(43)}`;
+    const endpoint = receiver();
+    const hue = createHue({ apiKey, baseUrl: endpoint.url, serviceName: "provider-spans" });
+    try {
+      await hue.model(
+        "synthetic-model",
+        async () => {
+          hue.recordProviderToolCalls({
+            output: [
+              {
+                type: "mcp_call",
+                id: "mcp-import",
+                name: "upload_traces",
+                server_label: "hue",
+                arguments: "{}",
+                error: `provider refused ${importAuthorization} at https://mcp.example.test/jobs/${importAuthorization}/status`,
+              },
+            ],
+          });
+        },
+        { provider: "openai" },
+      );
+      expect((await hue.flush()).instrumentationFailures).toBe(0);
+    } finally {
+      await hue.shutdown();
+      endpoint.stop();
+    }
+    const [failed] = endpoint.spans.filter((span) => span.name === "execute_tool upload_traces");
+    expect(failed?.status?.message).toBe(
+      "provider refused [redacted] at https://mcp.example.test/jobs/[redacted]",
+    );
+    expect(endpoint.raw.join(" ")).not.toContain(importAuthorization);
+  });
+
   test("a metadata-only catalog of nearly one export request keeps its summary", async () => {
     // About 990 KB of definitions: under the 1 MiB a catalog is read to for its summary (one
     // export request, which is also one content field's cap), far over the 256 KiB content cap

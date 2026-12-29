@@ -262,6 +262,20 @@ test("a listing's null fields are left out, so both SDKs digest its catalog alik
   expect(toolCatalogSummary(JSON.stringify(listing!.definitions))).toEqual(listingDigest.expected);
 });
 
+test("a trace-import authorization cut by the provider error scan is removed", () => {
+  // The 16,384-code-point scan ends inside the authorization; collapsing the long credential
+  // before it brings the cut tail into the exported text.
+  const lead = `token=${"x".repeat(16_000)} `;
+  const marker = "see ";
+  const partial = "hue_it_aaa_";
+  const gap = 16_384 - lead.length - marker.length - partial.length;
+  const cut = providerErrorDescription(
+    `${lead}${"y".repeat(gap)}${marker}${partial}${"a".repeat(39)}tail`,
+  );
+  expect(cut).toContain(marker);
+  expect(cut).not.toContain("hue_it_");
+});
+
 test("error text is scrubbed of credentials and bounded, identically to the Python SDK", () => {
   for (const { input, expected } of errorTexts.cases)
     expect(providerErrorDescription(input)).toBe(expected);
