@@ -2365,6 +2365,9 @@ No registry release is claimed until publication and registry acceptance complet
   cause from the `X-Hue-Diagnostic` header only. A large or unfinished 408, 429 or 5xx body from a
   service the target called was previously read whole while the case was recorded, holding that
   case's worker until the body ended.
+- A trace-import authorization (`hue_it_`) in a captured HTTP body, a provider error or a client
+  span's URL path is exported as `[redacted]`, like the other Hue credential prefixes. Free text
+  and path segments previously exported it unchanged.
 
 ### [0.16.3] - 2026-12-20
 

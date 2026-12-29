@@ -11,9 +11,10 @@ import json
 import time
 
 import pytest
+from test_http_capture import IMPORT_AUTHORIZATION
 
 from hue_sdk import Hue
-from hue_sdk._provider_tools import hosted_tool_activity
+from hue_sdk._provider_tools import MAX_ERROR_SCAN, hosted_tool_activity
 from hue_sdk._tool_definitions import with_tool_catalog_summary
 
 KEY = "synthetic-provider-span-key"
@@ -315,3 +316,31 @@ def test_server_address_keeps_an_underscore_in_the_mcp_server_host(receiver):
     spans, _ = record(receiver, False)
     search = named(spans, "execute_tool search_threads")[0]
     assert attrs(search)["server.address"].string_value == "mcp_server"
+
+
+def failed_call(receiver, error):
+    response = {"output": [{"type": "mcp_call", "id": "mcp-1", "name": "upload", "error": error}]}
+    with Hue(receiver.url, KEY, live_spans=False) as hue:
+        with hue.model("synthetic-model", provider="openai") as span:
+            span.record_provider_tool_calls(response)
+        hue.force_flush()
+        assert hue.export_status.instrumentation_failures == 0
+    failed = named(receiver.spans(), "execute_tool upload")[0]
+    assert failed.status.code == 2
+    return failed.status.message, b" ".join(body for _, _, body in receiver.requests)
+
+
+def test_an_import_authorization_in_a_provider_error_is_redacted(receiver):
+    message, raw = failed_call(receiver, {"message": f"rejected {IMPORT_AUTHORIZATION}"})
+    assert message == "rejected [redacted]"
+    assert IMPORT_AUTHORIZATION.encode() not in raw
+
+
+def test_an_import_authorization_in_a_cut_provider_error_is_redacted(receiver):
+    # Long enough that the scan cuts it, with the authorization whole before the cut.
+    lead = "token=" + "x" * 16_000 + " visible-note "
+    error = lead + IMPORT_AUTHORIZATION + " " + "z" * MAX_ERROR_SCAN
+    assert IMPORT_AUTHORIZATION in error[:MAX_ERROR_SCAN]
+    message, raw = failed_call(receiver, error)
+    assert message.startswith("token=[redacted] visible-note [redacted] zzz")
+    assert IMPORT_AUTHORIZATION.encode() not in raw

@@ -14,7 +14,7 @@ from opentelemetry.sdk.trace import SpanLimits, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import Link, SpanContext, SpanKind, TraceFlags
-from test_http_capture import BODY, attributes, http_spans
+from test_http_capture import BODY, IMPORT_AUTHORIZATION, attributes, http_spans
 from test_http_capture import app as app
 
 from hue_sdk import Hue
@@ -867,3 +867,13 @@ def test_live_and_final_uri_callbacks_cannot_expand_the_sdk_attribute_budget(
         assert b"synthetic-callback-expansion" not in exported_bytes(receiver)
     finally:
         provider.shutdown()
+
+
+def test_an_import_authorization_in_a_client_url_path_is_redacted(receiver, app):
+    with Hue(receiver.url, "synthetic-http-key", live_spans=False) as hue:
+        assert get("requests", f"{app.url}/v1/{IMPORT_AUTHORIZATION}/item") == BODY
+        assert hue.force_flush()
+    (span,) = http_spans(receiver)
+    assert attributes(span)["url.full"] == f"{app.url}/v1/[redacted]/item"
+    assert IMPORT_AUTHORIZATION.encode() not in exported_bytes(receiver)
+    assert app.requests[0][0] == f"/v1/{IMPORT_AUTHORIZATION}/item"
