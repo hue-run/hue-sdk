@@ -2356,6 +2356,8 @@ No registry release is claimed until publication and registry acceptance complet
 
 #### Fixed
 
+- `Hue()` no longer raises `TypeError` with OpenTelemetry 1.46.0, which accepts a logger's version
+  only by keyword.
 - `Hue.validate_project`, and `verify_trace` and `run_experiment` through it, read at most 64 KiB
   of the project response after decompression and fail with `ProjectValidationError` past it. A
   larger or expanding body from the origin was previously read whole. The client asks only for

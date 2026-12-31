@@ -965,7 +965,8 @@ class Hue:
         sdk_tracer_provider.add_span_processor(self._span_processor)
         sdk_logger_provider.add_log_record_processor(self._log_processor)
         self.tracer = self.tracer_provider.get_tracer(HUE_TRACER_SCOPE, __version__)
-        self._logger = self.logger_provider.get_logger("hue-run", __version__)
+        # OpenTelemetry 1.46.0 accepts the version only by keyword; every other release takes both.
+        self._logger = self.logger_provider.get_logger("hue-run", version=__version__)
 
     def __repr__(self) -> str:
         return f"Hue(capture_content={self.capture_content!r}, closed={self._closed!r})"

@@ -17,8 +17,10 @@ from opentelemetry.context import (
     get_value,
     set_value,
 )
+from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest
+from opentelemetry.sdk._logs import LoggerProvider as SdkLoggerProvider
 
-from hue_sdk import Hue, _otel_compat
+from hue_sdk import Hue, __version__, _otel_compat
 
 # OpenTelemetry's own SDK modules bind the suppression key at import time. Import them before
 # removing the key so only Hue's import path sees an opentelemetry-api release without it.
@@ -46,6 +48,30 @@ def test_owned_logger_provider_shuts_down_without_logs(receiver):
     assert hue.force_flush()
     assert hue.shutdown()
     assert [span.name for span in receiver.spans()] == ["shutdown-probe"]
+
+
+def test_owned_logger_accepts_keyword_only_version(receiver, monkeypatch):
+    # OpenTelemetry 1.46.0 made get_logger's version keyword-only; 1.46.1 restored the position.
+    original = SdkLoggerProvider.get_logger
+
+    def keyword_only(self, name, *, version=None, schema_url=None, attributes=None):
+        return original(self, name, version=version, schema_url=schema_url, attributes=attributes)
+
+    monkeypatch.setattr(SdkLoggerProvider, "get_logger", keyword_only)
+    with Hue(receiver.url, "synthetic-compat-key", live_spans=False) as hue:
+        with hue.model("synthetic-model", provider="synthetic") as model:
+            model.log_inference(
+                output=[{"role": "assistant", "parts": [{"type": "text", "content": "ok"}]}]
+            )
+        assert hue.force_flush()
+    scopes = [
+        scope.scope
+        for path, _, body in receiver.requests
+        if path.endswith("/logs")
+        for resource in ExportLogsServiceRequest.FromString(body).resource_logs
+        for scope in resource.scope_logs
+    ]
+    assert [(scope.name, scope.version) for scope in scopes] == [("hue-run", __version__)]
 
 
 def test_export_context_marks_hue_work_and_otel_suppression():
