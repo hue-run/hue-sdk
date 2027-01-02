@@ -16,6 +16,10 @@ refuses to publish a version without a matching entry below.
   listener. The generated bootstrap previously also started the application on a random loopback
   port, where any local process could call its routes while setup ran and could write the
   evidence that setup records for the instrumented request.
+- `hue traces import prepare` opens each file it listed once, without following a symbolic link,
+  and reads it through that open file; on Linux it walks subdirectories through descriptors the
+  same way. It previously opened listed entries again by path, so an entry replaced by a link
+  after the listing was followed and its target packed into the bundle.
 
 ### [0.32.3] - 2026-12-20
 
