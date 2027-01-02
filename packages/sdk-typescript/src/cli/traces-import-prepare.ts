@@ -1,6 +1,15 @@
 import { createHash } from "node:crypto";
-import type { Dirent } from "node:fs";
-import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { constants as fsConstants, type Dirent } from "node:fs";
+import {
+  type FileHandle,
+  mkdir,
+  open,
+  readdir,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { basename, join, relative, resolve, sep } from "node:path";
 import { gzipSync } from "node:zlib";
 import { sdkVersion } from "../version.js";
@@ -93,15 +102,19 @@ interface SourceFile {
 
 const posixPath = (path: string) => path.split(sep).join("/");
 
-async function readHead(path: string, length: number): Promise<Uint8Array> {
-  const handle = await open(path, "r");
-  try {
-    const buffer = Buffer.alloc(length);
-    const { bytesRead } = await handle.read(buffer, 0, length, 0);
-    return buffer.subarray(0, bytesRead);
-  } finally {
-    await handle.close();
-  }
+// O_NOFOLLOW, O_NONBLOCK and O_DIRECTORY are absent on Windows, where the dirent check already
+// rejected links.
+const NO_FOLLOW = fsConstants.O_NOFOLLOW ?? 0;
+const READ_FILE = fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0);
+const READ_DIRECTORY = fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0);
+/** What an open with O_NOFOLLOW fails with on a link: ELOOP, or EMLINK on FreeBSD. */
+const isLinkRefusal = (error: unknown) =>
+  ["ELOOP", "EMLINK"].includes((error as NodeJS.ErrnoException).code ?? "");
+
+async function readHead(handle: FileHandle, length: number): Promise<Uint8Array> {
+  const buffer = Buffer.alloc(length);
+  const { bytesRead } = await handle.read(buffer, 0, length, 0);
+  return buffer.subarray(0, bytesRead);
 }
 
 /**
@@ -115,6 +128,12 @@ async function* sourceFiles(
 ): AsyncGenerator<SourceFile> {
   const root = resolve(input);
   const info = await stat(root);
+  const descriptorPaths =
+    process.platform === "linux" &&
+    (await stat("/proc/self/fd").then(
+      (fd) => fd.isDirectory(),
+      () => false,
+    ));
   let count = 0;
   const seen = () => {
     if (++count > PREPARE_LIMITS.files)
@@ -125,33 +144,50 @@ async function* sourceFiles(
     const code = (error as NodeJS.ErrnoException).code;
     return `the ${what} could not be read${code ? ` (${code})` : ""}`;
   };
-  async function* file(path: string, name: string): AsyncGenerator<SourceFile> {
+  /** Each entry is opened once, never through a link put in its place after the listing, and
+   * everything read of it (its type, size and bytes) comes from that open file. */
+  async function* file(path: string, name: string, follow = false): AsyncGenerator<SourceFile> {
     seen();
-    let size: number;
-    let head: Uint8Array;
+    let handle: FileHandle | undefined;
     try {
-      size = (await stat(path)).size;
-      head = await readHead(path, 4);
-    } catch (error) {
-      // A file the walk can list but not open (permissions, a file removed meanwhile) is
-      // reported; the rest of the input is still prepared.
-      unsupported.push({ file: name, reason: unreadable("file", error) });
-      return;
+      let size: number;
+      let head: Uint8Array;
+      try {
+        handle = await open(path, follow ? READ_FILE : READ_FILE | NO_FOLLOW);
+        const info = await handle.stat();
+        if (!info.isFile()) {
+          unsupported.push({ file: name, reason: "not a regular file" });
+          return;
+        }
+        size = info.size;
+        head = await readHead(handle, 4);
+      } catch (error) {
+        // A file the walk can list but not open (permissions, a file removed meanwhile) is
+        // reported; the rest of the input is still prepared.
+        unsupported.push({
+          file: name,
+          reason: !follow && isLinkRefusal(error) ? "a symbolic link" : unreadable("file", error),
+        });
+        return;
+      }
+      if (isZipSignature(head)) {
+        yield* archive(handle, name);
+        return;
+      }
+      if (size > PREPARE_LIMITS.fileBytes) {
+        unsupported.push({ file: name, reason: `larger than ${PREPARE_LIMITS.fileBytes} bytes` });
+        return;
+      }
+      const opened = handle;
+      yield { name, size, read: () => opened.readFile() };
+    } finally {
+      await handle?.close().catch(() => {});
     }
-    if (isZipSignature(head)) {
-      yield* archive(path, name);
-      return;
-    }
-    if (size > PREPARE_LIMITS.fileBytes) {
-      unsupported.push({ file: name, reason: `larger than ${PREPARE_LIMITS.fileBytes} bytes` });
-      return;
-    }
-    yield { name, size, read: () => readFile(path) };
   }
-  async function* archive(path: string, name: string): AsyncGenerator<SourceFile> {
+  async function* archive(handle: FileHandle, name: string): AsyncGenerator<SourceFile> {
     let zip: ZipArchive;
     try {
-      zip = await ZipArchive.open(path);
+      zip = await ZipArchive.open(handle);
     } catch (error) {
       unsupported.push({
         file: name,
@@ -176,39 +212,53 @@ async function* sourceFiles(
       await zip.close().catch(() => {});
     }
   }
-  async function* directory(path: string, depth: number): AsyncGenerator<SourceFile> {
+  /** Walks the directory named `path` (for the report) and reached at `at`. Where the system
+   * names open descriptors (`/proc/self/fd`), a subdirectory is opened once without following a
+   * link and its entries are listed and opened through that descriptor, as `openat` would. */
+  async function* directory(path: string, at: string, depth: number): AsyncGenerator<SourceFile> {
     if (depth > PREPARE_LIMITS.depth)
       throw new PrepareError(`The directory tree is deeper than ${PREPARE_LIMITS.depth} levels`);
+    let handle: FileHandle | undefined;
     let entries: Dirent[];
     try {
-      entries = await readdir(path, { withFileTypes: true });
+      if (descriptorPaths) {
+        // The input itself is the path the user named, a link or not.
+        handle = await open(at, depth === 0 ? READ_DIRECTORY : READ_DIRECTORY | NO_FOLLOW);
+        at = `/proc/self/fd/${handle.fd}`;
+      }
+      entries = await readdir(at, { withFileTypes: true });
     } catch (error) {
+      await handle?.close().catch(() => {});
       // The input itself must be readable; a subdirectory that is not is reported and skipped.
       if (depth === 0) throw error;
       seen();
       unsupported.push({
         file: posixPath(relative(root, path)),
-        reason: unreadable("directory", error),
+        reason: isLinkRefusal(error) ? "a symbolic link" : unreadable("directory", error),
       });
       return;
     }
-    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-    for (const entry of entries) {
-      const child = join(path, entry.name);
-      const name = posixPath(relative(root, child));
-      if (entry.isSymbolicLink()) {
-        seen();
-        unsupported.push({ file: name, reason: "a symbolic link" });
-      } else if (entry.isDirectory()) yield* directory(child, depth + 1);
-      else if (entry.isFile()) yield* file(child, name);
-      else {
-        seen();
-        unsupported.push({ file: name, reason: "not a regular file" });
+    try {
+      entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      for (const entry of entries) {
+        const child = join(path, entry.name);
+        const name = posixPath(relative(root, child));
+        if (entry.isSymbolicLink()) {
+          seen();
+          unsupported.push({ file: name, reason: "a symbolic link" });
+        } else if (entry.isDirectory()) yield* directory(child, join(at, entry.name), depth + 1);
+        else if (entry.isFile()) yield* file(join(at, entry.name), name);
+        else {
+          seen();
+          unsupported.push({ file: name, reason: "not a regular file" });
+        }
       }
+    } finally {
+      await handle?.close().catch(() => {});
     }
   }
-  if (info.isDirectory()) yield* directory(root, 0);
-  else if (info.isFile()) yield* file(root, basename(root));
+  if (info.isDirectory()) yield* directory(root, root, 0);
+  else if (info.isFile()) yield* file(root, basename(root), true);
   else throw new PrepareError("The input is neither a file nor a directory");
 }
 

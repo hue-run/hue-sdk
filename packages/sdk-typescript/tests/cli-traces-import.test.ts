@@ -9,13 +9,16 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  realpath,
   rename,
   rm,
   stat,
+  symlink,
   writeFile,
 } from "node:fs/promises";
+import * as fsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { Writable } from "node:stream";
 import { crc32, deflateRawSync, gunzipSync, gzipSync } from "node:zlib";
 import { runTracesCommand, TRACES_USAGE, type TracesCommandIo } from "../src/cli/traces-import.js";
@@ -1252,6 +1255,92 @@ describe("hue traces import prepare", () => {
     },
   );
 
+  describe("never reads through a link put in place of a listed entry", () => {
+    const outsideTrace = JSON.stringify(
+      envelope({}, [
+        otlpSpan(
+          { traceId: L2, spanId: "2".repeat(16) },
+          "job",
+          "1760000000000000000",
+          "1760000001000000000",
+        ),
+      ]),
+    );
+    const insideTraces = [T1, Buffer.from(T2_B64, "base64").toString("hex")];
+    const traceIds = async (directory: string) =>
+      (await readManifest(directory)).traces.map((trace) => trace.trace_id);
+
+    /** Prepares `input` after replacing `entry` with a link to `target` right after its
+     * directory was listed, before the walk opens it. */
+    async function prepareReplaced(input: string, entry: string, target: string) {
+      const parent = await realpath(dirname(join(input, entry)));
+      const name = basename(entry);
+      const listed = fsPromises.readdir;
+      let replaced = false;
+      const spy = spyOn(fsPromises, "readdir").mockImplementation((async (
+        ...args: Parameters<typeof listed>
+      ) => {
+        const entries = await listed(...args);
+        if (!replaced && (await realpath(String(args[0]))) === parent) {
+          replaced = true;
+          await rename(join(parent, name), join(parent, `${name}.moved`));
+          await symlink(target, join(parent, name));
+        }
+        return entries;
+      }) as typeof listed);
+      try {
+        const result = await run(["import", "prepare", input, "--json"]);
+        expect(replaced).toBe(true);
+        expect(result.code).toBe(0);
+        return JSON.parse(result.stdout) as Record<string, any>;
+      } finally {
+        spy.mockRestore();
+      }
+    }
+
+    test("a file", async () => {
+      const root = await scratch();
+      const input = join(root, "bundle");
+      await writeFixtures(input, { "a.json": Buffer.from(otlpFile), "b.json": Buffer.from("{}") });
+      await writeFile(join(root, "outside.json"), outsideTrace);
+      const report = await prepareReplaced(input, "b.json", join(root, "outside.json"));
+      expect(report.files.unsupported).toEqual([{ file: "b.json", reason: "a symbolic link" }]);
+      expect(await traceIds(report.output_directory)).toEqual(insideTraces);
+    });
+
+    test("a directory", async () => {
+      const root = await scratch();
+      const input = join(root, "bundle");
+      await writeFixtures(input, {
+        "a.json": Buffer.from(otlpFile),
+        "nested/b.json": Buffer.from("{}"),
+      });
+      await writeFixtures(join(root, "outside"), { "c.json": Buffer.from(outsideTrace) });
+      const report = await prepareReplaced(input, "nested", join(root, "outside"));
+      // Linux refuses the link as not a directory (ENOTDIR), other systems as a link (ELOOP).
+      expect(report.files.unsupported).toMatchObject([{ file: "nested" }]);
+      expect(await traceIds(report.output_directory)).toEqual(insideTraces);
+    });
+
+    test("a file in a subdirectory, replaced by a link to an archive", async () => {
+      const root = await scratch();
+      const input = join(root, "bundle");
+      await writeFixtures(input, {
+        "a.json": Buffer.from(otlpFile),
+        "nested/b.zip": Buffer.from("{}"),
+      });
+      await writeFile(
+        join(root, "outside.zip"),
+        buildZip([{ name: "c.json", bytes: Buffer.from(outsideTrace) }]),
+      );
+      const report = await prepareReplaced(input, "nested/b.zip", join(root, "outside.zip"));
+      expect(report.files.unsupported).toEqual([
+        { file: "nested/b.zip", reason: "a symbolic link" },
+      ]);
+      expect(await traceIds(report.output_directory)).toEqual(insideTraces);
+    });
+  });
+
   test("closes each archive once its members were read, before opening the next", async () => {
     const root = await scratch();
     const input = join(root, "bundle");
@@ -1280,9 +1369,9 @@ describe("hue traces import prepare", () => {
     const events: string[] = [];
     const originalOpen = ZipArchive.open.bind(ZipArchive);
     const originalClose = ZipArchive.prototype.close;
-    const openSpy = spyOn(ZipArchive, "open").mockImplementation(async (path: string) => {
+    const openSpy = spyOn(ZipArchive, "open").mockImplementation(async (source) => {
       events.push("open");
-      return originalOpen(path);
+      return originalOpen(source);
     });
     const closeSpy = spyOn(ZipArchive.prototype, "close").mockImplementation(async function (
       this: ZipArchive,

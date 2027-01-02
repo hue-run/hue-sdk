@@ -696,7 +696,8 @@ npx -y @hue-run/sdk@latest traces import upload ./exports.hue-import --authoriza
 ```
 
 **Prepare.** `prepare <path>` reads a file, a directory tree or a ZIP archive (members are inflated
-in memory; encrypted members, unsafe paths and nested archives are listed, not read) and
+in memory; encrypted members, unsafe paths and nested archives are listed, not read; a symbolic
+link in the tree is listed, not followed, even one put in place of an entry after it was listed) and
 recognizes each file by its content, never by its name. A file may be gzip (every member) or zstd
 (every frame, skippable frames passed over; zstd needs Node.js 22.15 or later) compressed, at most
 64 MiB decompressed, and hold one JSON document, a JSON array of records, JSON Lines or binary OTLP,

@@ -103,8 +103,9 @@ export class ZipArchive {
     readonly members: readonly ZipMember[],
   ) {}
 
-  static async open(path: string): Promise<ZipArchive> {
-    const handle = await open(path, "r");
+  /** Opens the archive at `source`, or reads an already open file, which the archive then owns. */
+  static async open(source: string | FileHandle): Promise<ZipArchive> {
+    const handle = typeof source === "string" ? await open(source, "r") : source;
     try {
       const members = await ZipArchive.list(handle);
       return new ZipArchive(handle, members);
